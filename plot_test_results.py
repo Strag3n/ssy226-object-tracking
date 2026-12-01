@@ -27,6 +27,45 @@ def find_run(folder):
     return folder
 
 
+def scan_detections(folder):
+    """Return {(detection folder, recording): file} and class counts for saved detections."""
+    groups = {}
+    category_counts = {}
+    for path in folder.rglob('*.json'):
+        try:
+            row = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if 'detections' in row and 'source_image' in row:
+            groups.setdefault((path.parent, row['recording']), path)
+            for item in row['detections']:
+                label = item['class_name']
+                category_counts[label] = category_counts.get(label, 0) + 1
+    return groups, category_counts
+
+
+def has_filtered_position(measurements):
+    with measurements.open(encoding='utf-8') as source:
+        for line in source:
+            if line.strip():
+                return 'filtered_position' in json.loads(line)
+    return False
+
+
+def kalman_only_inputs(run, source_run):
+    """Inputs for a Kalman-only run: its own measurements.jsonl if it holds filtered
+    positions; otherwise the source run's measurements.jsonl with this run's kalman.csv."""
+    own = next(iter(sorted(run.rglob('measurements.jsonl'))), None)
+    csv_file = next(iter(sorted(run.rglob('kalman.csv'))), None)
+    if own is not None and has_filtered_position(own):
+        return own, None
+    if csv_file is not None:
+        source = own or next((p for p in (source_run / 'kalman' / 'measurements.jsonl',
+                                          source_run / 'measurements.jsonl') if p.is_file()), None)
+        return source, csv_file
+    return None, None
+
+
 def choose_saved_run():
     """Select a run folder and infer its recording and matching saved inputs."""
     import tkinter as tk
@@ -42,18 +81,16 @@ def choose_saved_run():
             if not selected:
                 return None
             folder = Path(selected)
-            groups = {}
-            category_counts = {}
-            for path in folder.rglob('*.json'):
-                try:
-                    row = json.loads(path.read_text(encoding='utf-8'))
-                except (OSError, ValueError):
-                    continue
-                if 'detections' in row and 'source_image' in row:
-                    groups.setdefault((path.parent, row['recording']), path)
-                    for item in row['detections']:
-                        label = item['class_name']
-                        category_counts[label] = category_counts.get(label, 0) + 1
+            groups, category_counts = scan_detections(folder)
+            kalman_run = None
+            if not groups:
+                # Kalman-only (mode 5) runs have no detections of their own: reuse the
+                # detections from the full-pipeline run of the same recording.
+                for source_run in sorted(folder.parent.glob('*_full-pipeline'), reverse=True):
+                    groups, category_counts = scan_detections(source_run)
+                    if len(groups) == 1:
+                        kalman_run = folder
+                        break
             if len(groups) != 1:
                 messagebox.showerror('Choose one test run',
                     'No saved detections found.' if not groups else
@@ -70,12 +107,23 @@ def choose_saved_run():
                 if not reference_name:
                     continue
                 reference = Path(reference_name)
-            run = find_run(detection_folder)
+            run = kalman_run or find_run(detection_folder)
             measurements = next((p for p in (run / 'kalman' / 'measurements.jsonl',
                                              run / 'measurements.jsonl') if p.is_file()), None)
+            kalman_csv = None
+            if kalman_run is not None:
+                measurements, kalman_csv = kalman_only_inputs(run, find_run(detection_folder))
+                if measurements is None:
+                    messagebox.showerror('Kalman-only run',
+                        'No measurements.jsonl or kalman.csv found in this run.', parent=root)
+                    continue
+                print(f'Kalman-only run: {run.name}')
+                print(f'  detections from: {detection_folder}')
+                print(f'  Kalman data:     {measurements}'
+                      + (f' + {kalman_csv}' if kalman_csv else ''))
             category = max(category_counts, key=category_counts.get) if category_counts else CATEGORY
             output = run / 'plots' / 'position_comparison.png'
-            return reference, detection_folder, output, measurements, category
+            return reference, detection_folder, output, measurements, category, kalman_csv
     finally:
         root.destroy()
 
@@ -190,7 +238,8 @@ def main():
         selection = choose_saved_run()
         if selection is None:
             return
-        args.reference, args.detections, args.output, args.kalman, args.category = selection
+        (args.reference, args.detections, args.output, args.kalman, args.category,
+         args.kalman_csv) = selection
     elif args.reference is None or args.detections is None:
         parser.error('Supply reference and detections paths, or run without arguments to open the folder picker.')
     if args.output is None:
