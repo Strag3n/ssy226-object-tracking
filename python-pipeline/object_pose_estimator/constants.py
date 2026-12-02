@@ -6,8 +6,8 @@ CY = 120.0
 
 # Kalman filter noise 
 FPS                    = 30.0
-PROCESS_NOISE_POSITION = 0.5    # m² per tick
-PROCESS_NOISE_VELOCITY = 20     # (m/s)² per tick
+PROCESS_NOISE_POSITION = [0.5, 0.5, 0.5] # m² per tick
+PROCESS_NOISE_VELOCITY = [20, 0.2, 20]  # (m/s)² per tick
 MEASUREMENT_NOISE_POSITION = 0.005  # m²
 OCCLUSION_R_SCALE      = 2000
 VELOCITY_ZERO_THRESH   = 0.05   # m/s — zero velocity below this on OCC entry

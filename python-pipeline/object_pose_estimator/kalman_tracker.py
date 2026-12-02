@@ -25,7 +25,8 @@ class KalmanTracker:
         self.H[1, 1] = 1.0
         self.H[2, 2] = 1.0
 
-        self.Q = np.diag([process_noise_pos] * 3 + [process_noise_vel] * 3)
+        self.Q = np.diag([process_noise_pos[0], process_noise_pos[1], process_noise_pos[2],
+                          process_noise_vel[0], process_noise_vel[1], process_noise_vel[2]])
         self.R_base = np.eye(3) * measurement_noise
 
     def initialize(self, position: np.ndarray) -> None:

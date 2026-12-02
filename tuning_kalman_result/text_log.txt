@@ -1,0 +1,68 @@
+Doing changes in python-pipeline\object_pose_estimator\constants.py, lines 9–13
+
+Original values from old Component 
+# Kalman filter noise 
+FPS                    = 30.0
+PROCESS_NOISE_POSITION = 0.5    # m² per tick				
+PROCESS_NOISE_VELOCITY = 20     # (m/s)² per tick
+MEASUREMENT_NOISE_POSITION = 0.005  # m²
+OCCLUSION_R_SCALE      = 2000
+VELOCITY_ZERO_THRESH   = 0.05   # m/s — zero velocity below this on OCC entry
+
+
+Looking at the baseline in apple occlusion, it was seen that in v it had big problems with one wrong measurement before full occlusion that caused drift, since it assumed a velocity that shouldn't be there. A smaller Q_vel should tell the filter that the velocity changes slower, so one wrong measurement should no longer create such a large velocity.
+
+Test 1: Decreased PROCESS_NOISE_VELOCITY from 20 to 0.2 
+Result: looking at apple-occlusion, in u it is worse, it Estimates the velocity to small, so bigger jump when reoucuring after occlusions In u the apple really moves, and its velocity changes. With a small Q_vel, the filter adapts its velocity too slowly to these real changes, so it lags behind and the jump at reappearance becomes larger.
+
+in v it seems better, Estimates the velocity more accurately, doesnt seem to take the measurement value with big offset as much into acocunt  
+Maybe it would be better to be able to tune for u and v with different weights, seem that here u need to trust measurements more and v need to trust model more, or maybe both need to trust modell more. Will try that.the model
+Question: Can we assume that it is more normal with changes in x than in y, or is that just the case for this specific data?
+
+Test 2: Changed PROCESS_NOISE_VELOCITY to 2  
+Result: feels like test, it is still a bad compromise where one is better and one is worse than the baseline and the opposite for test 1 
+=> no single value on Q_vel seem to fit both u and v
+
+Duing more test changes the model was trusted more
+=> makes v better and u worse. 
+v: the errors come from bad measurements (outliers, the wrong object) =>should trust the model more
+u: the object really moves (the hand, or the robot moving sideways) => trusting the model more makes it lag, takes longer time to adapt to Changes in velocity.
+
+Conclusion: filter needs to listen to the measurements enough to follow real changes in velocity (u), but not so much that a single wrong measurement creates a false velocity (v). 
+
+Test 3: Changed so we can have diff weights on x,y,z , where x correspond to u and y to v 
+       Before (in kalman_tracker.py) self.Q = np.diag([process_noise_pos] * 3 + [process_noise_vel] * 3)
+updated:         self.Q = np.diag([process_noise_pos[0], process_noise_pos[1], process_noise_pos[2],
+                          process_noise_vel[0], process_noise_vel[1], process_noise_vel[2]])
+
+PROCESS_NOISE_POSITION = [0.5, 0.5, 0.5]
+PROCESS_NOISE_VELOCITY = [20, 0.2, 20] so best seen value for u resp v so far, kept values for z 
+
+so allows more change in velocity for u than v 
+
+Result: u looks like baseline now, quite good. v is better, but still a lot of drift 
+
+Test 4: decrease process noise for y (velocity)
+PROCESS_NOISE_POSITION = keept same as test 3 
+PROCESS_NOISE_VELOCITY = [20, 0.01, 20] 
+no huge change, v still lokes quite noisy overall, psoition follows measurement to much so needs to trust model more on position
+
+Test 5: decrease process noise for y (position)
+
+PROCESS_NOISE_POSITION = [0.5, 0.01, 0.5] 
+PROCESS_NOISE_VELOCITY = keept same as test 4 
+Was worse, still noisy, bigger drift 
+
+
+Lowering Q_pos did not help, so Q_pos stays at 0.5.
+best values so far is Q_pos = 0.5, Q_vel = [20, 0.2, 20].
+
+
+Test 6:
+tried best values on banana, movin robot, made almost no diffference if even any diff
+
+
+conclusion(????): tuning Q can't separate bad measurements from good ones, tuning q might not be the right answer, or at least not the only answer. can it be that q should be tuned for position to trust model more than measurement but then add some kind of check that removes or thrust bad measurements less . maybe we should play more with the occlusion ratio scaling . howeveeeer that could cause to still have wrong measurements since if occlsion ratio is normal just wrong object detectd, it will be a wrong measurment that is still trusted 
+
+conclusion: still to complicated process to comaopre results,only this took hours to go thru comapre Pictures (and then at start only compared one data, then at end comapred with one more), to many things in foldr in Another olfder in Another folder and so on , hard to find 
+l
