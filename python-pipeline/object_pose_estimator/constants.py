@@ -4,14 +4,14 @@ FY = 525.0
 CX = 160.0
 CY = 120.0
 
-# Kalman filter noise 
+# Kalman filter noise and outlier rejection
 FPS                    = 30.0
 PROCESS_NOISE_POSITION = [0.5, 0.5, 0.5] # m² per tick
 PROCESS_NOISE_VELOCITY = [20, 0.2, 20]  # (m/s)² per tick
 MEASUREMENT_NOISE_POSITION = 0.005  # m²
 OCCLUSION_R_SCALE      = 2000
 VELOCITY_ZERO_THRESH   = 0.05   # m/s — zero velocity below this on OCC entry
-
+OUTLIER_DISTANCE       = 0.2 # in m, if measurement is further than this from prediction it is rejected 
 # Depth Anything EMA scaling
 DA_SCALE_EMA_ALPHA = 0.05
 DA_SCALE_CLIP      = (0.5, 2.0)

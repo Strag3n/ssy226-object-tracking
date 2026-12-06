@@ -1,6 +1,6 @@
 import numpy as np
 
-
+from .constants import OUTLIER_DISTANCE
 class KalmanTracker:
     def __init__(self,
                  dt: float = 0.2,
@@ -46,11 +46,14 @@ class KalmanTracker:
                occlusion_ratio: float = 0.0,
                occlusion_r_scale: float = 5.0) -> np.ndarray:
         R = self.R_base * (1.0 + occlusion_r_scale * occlusion_ratio)
-
         y = measurement - self.H @ self.x          # innovation
+
+        if np.linalg.norm(y) > OUTLIER_DISTANCE:
+            print("rejected outlier, skipped update step")
+            return self.x[:3].copy() # only returns prediction, skip update, don't want to use outliers 
+
         S = self.H @ self.P @ self.H.T + R         # innovation covariance
         K = self.P @ self.H.T @ np.linalg.inv(S)   # Kalman gain
-
         self.x = self.x + K @ y
         self.P = (np.eye(6) - K @ self.H) @ self.P
         return self.x[:3].copy()
