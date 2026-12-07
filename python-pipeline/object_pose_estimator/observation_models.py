@@ -19,6 +19,8 @@ SEGMENTATION_HEIGHT = 240
 
 
 def _pick_device() -> str:
+    import torch
+
     if torch.cuda.is_available():
         return "cuda"
     if torch.backends.mps.is_available():
@@ -92,6 +94,8 @@ class ObjectDetector:
     Keep those boxes and also map them back to full-resolution image pixels
     for visualization. Original image arrays and source metadata stay intact.
     """
+    segmentation_bbox_format = 'xyxy_resized_image_pixels_unclipped'
+
     def __init__(self, model_id='IDEA-Research/grounding-dino-tiny',
                  confidence=0.25, device=None, categories=None):
         if not 0 <= confidence <= 1:
@@ -181,10 +185,75 @@ class ObjectDetector:
                       image_height=image.height, model=self.model_id,
                       confidence_threshold=self.confidence, device=self.device,
                       object_categories=self.categories, bbox_format='xyxy_original_image_pixels',
-                      segmentation_bbox_format='xyxy_resized_image_pixels_unclipped',
+                      segmentation_bbox_format=self.segmentation_bbox_format,
                       detections=list(measurement.detections))
         stem.with_suffix('.json').write_text(json.dumps(record, indent=2), encoding='utf-8')
         return image_path
+
+
+class YoloSegmenter(ObjectDetector):
+    """Produce detection records and one RGB-aligned mask for the pose pipeline."""
+
+    segmentation_bbox_format = 'xyxy_original_image_pixels'
+
+    def __init__(self, model_id, confidence, device, categories, min_mask_area):
+        try:
+            from ultralytics import YOLO
+        except ImportError as error:
+            raise ImportError('Install YOLO26 with: python -m pip install "ultralytics>=8.4.0"') from error
+
+        self.model_id = model_id
+        self.confidence = confidence
+        self.device = device if device is not None else _pick_device()
+        self.categories = list(categories)
+        self.min_mask_area = max(1, min_mask_area)
+        self.model = YOLO(model_id)
+        if self.model.task != 'segment':
+            raise ValueError(f'Use instance segmentation weights for YOLO: {model_id}')
+
+        class_ids = {name.casefold(): index for index, name in self.model.names.items()}
+        self.target_names = {}
+        for category in self.categories:
+            name = category.strip().casefold()
+            class_id = class_ids.get(name)
+            if class_id is None and name == 'mug':
+                class_id = class_ids.get('cup')
+            if class_id is None:
+                raise ValueError(f'{model_id} has no class for {category!r}. '
+                                 'Use option 2 (Grounding DINO + SAM2) or custom YOLO segmentation weights.')
+            self.target_names[class_id] = category
+
+    def __call__(self, measurement: Measurement):
+        rgb = measurement.data
+        height, width = rgb.shape[:2]
+        result = self.model.predict(
+            Image.fromarray(rgb), device=self.device, conf=self.confidence,
+            classes=list(self.target_names), retina_masks=True, verbose=False,
+        )[0]
+        detections = []
+        saved_mask = (None, None, None)
+        if result.boxes is not None and len(result.boxes):
+            boxes = result.boxes.xyxy.cpu().numpy()
+            scores = result.boxes.conf.cpu().numpy()
+            classes = result.boxes.cls.int().cpu().tolist()
+            for box, score, class_id in zip(boxes, scores, classes):
+                detections.append(dict(
+                    class_name=self.target_names[class_id], confidence=float(score),
+                    bbox_xyxy=box.tolist(), bbox_xyxy_segmentation=box.tolist(),
+                    segmentation_image_size=[width, height]))
+
+            if result.masks is not None:
+                masks = result.masks.data
+                if tuple(masks.shape[1:]) != (height, width):
+                    raise ValueError('YOLO masks must align with the original RGB image')
+                for index in np.argsort(-scores):
+                    mask = (masks[int(index)] > 0).cpu().numpy().astype(np.uint8)
+                    ys, xs = np.nonzero(mask)
+                    if xs.size >= self.min_mask_area:
+                        bbox = np.array([xs.min(), ys.min(), xs.max(), ys.max()], dtype=np.float32)
+                        saved_mask = (mask, bbox, None)
+                        break
+        return replace(measurement, detections=tuple(detections)), saved_mask
 
 
 class Segmenter:
@@ -201,6 +270,11 @@ class Segmenter:
         self.min_score, self.min_mask_area = min_score, min_mask_area
 
     def segment(self, rgb, detections):
+
+        # if its not detected we do not need to do a segmentation
+        if not detections:
+            return None, None, None
+
         import cv2
         image = np.asarray(rgb, dtype=np.uint8)
         image = cv2.resize(image, (self.width, self.height))

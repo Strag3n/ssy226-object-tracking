@@ -2,11 +2,11 @@
 
 This project evaluates an offline object detection and position-tracking pipeline using recorded robot camera data. It supports object detection, segmentation, depth estimation, 3D position and occlusion estimation, positional Kalman filtering, manual 2D reference annotation, and result plots.
 
-The recordings are processed offline. The pipeline does not control the robot. The implemented full-pipeline test covers position tracking; rotation filtering and grasp/TF handling are outside this test.
+The recordings are processed offline. The pipeline does not control the robot. The full-pipeline test covers position and PCA orientation tracking; grasp/TF handling is outside this test. Orientation is expressed in the camera frame, which can move with the robot. PCA axes describe the visible shape and are ambiguous for symmetric objects.
 
 ## Quick start
 
-All commands below assume your terminal is inside `baseline` and your Python environment is activated.
+Run the commands from the `ssy226-object-tracking` repository with your Python environment active.
 
 ```powershell
 python python-pipeline/start.py
@@ -25,10 +25,10 @@ The annotation tool opens a file picker for an extracted recording's `index.csv`
 
 | Path | Purpose |
 | --- | --- |
-| `../pose-estimation-data-new/` | Original recordings (`.db3` files), outside `baseline`. |
+| `../pose-estimation-data-new/` | Original recordings (`.db3` files), outside the repository. |
 | `python-data-extraction/` | Code for exporting the recordings without ROS. |
 | `extracted-data/` | Exported images, point clouds, calibration, transforms and per-recording indexes. |
-| `python-pipeline/start.py` | Entry point for the five test modes and main detection settings. |
+| `python-pipeline/start.py` | Entry point for running and comparing experiments. |
 | `python-pipeline/object_pose_estimator/` | Observation models, offline runners, positional filter and related modules. |
 | `python-pipeline/video.py` | Video export, timing utilities and additional plots. |
 | `reference_points.py` | Interactive object-centre annotation tool. |
@@ -110,8 +110,34 @@ First choose the recording, then choose a test mode:
 | 3 | Segmentation only | Saved detections from mode 1 or 2, matching extracted frames and SAM2. |
 | 4 | 3D position preparation | Saved segmentation from mode 3, matching detections, extracted point clouds/calibration and required models. |
 | 5 | Kalman only | Saved 3D measurements from mode 4 or a completed mode 2 run. No detection, SAM2 or depth inference is rerun. |
+| 6 | Compare saved runs | Two completed runs from the selected recording. |
 
 For modes 3–5, the menu asks you to select saved input for the same recording. Separate-stage tests create their own run folders; they do not overwrite the source run.
+
+### Results and experiments
+
+New runs are grouped by recording, stage and model combination. Each run gets a unique directory. A full-pipeline run with SAM 2.1 Tiny appears under a path like this:
+
+```text
+results/apple-occlusion/full/
+  gdino-tiny__sam2.1-tiny__da2-indoor-small/
+    r0-YYMMDD-HHMMSS-xxxxxxxx/
+      run.json
+      object-detection/
+      segmentation/
+      depth-model/
+      3d-occlusion/
+      kalman/
+      timing/
+      video/
+      plots/
+```
+
+The model folder lists the detector, segmenter and depth model in that order. The `r0` prefix identifies the recording take, such as `apple-occlusion_0`. `run.json` records the full model IDs, settings, input paths and completion status. Set `EXPERIMENT_LABEL` in `python-pipeline/start.py` to identify a configuration such as `tiny-higher-sam-threshold` in the menus. Use `GDINO_MODEL` in that file to change the detector. Use `SAM2_MODEL` and `DEPTH_MODEL` in `python-pipeline/object_pose_estimator/constants.py` to change the segmenter and metric depth checkpoints. Keep the same recording and change one setting at a time when measuring its effect.
+
+Use mode 3 with the same saved detections to test two segmenters. Use mode 4 with the same saved masks to test two depth configurations, or mode 5 with the same saved 3D measurements to test filters. Use mode 6 to compare any pair of runs from the same mode. It can also compare a segmentation-only run against the segmentation from a full run. Mask IoU and depth differences measure agreement between runs. Measuring accuracy requires reference data.
+
+Earlier result folders remain usable. Keep them at their existing paths when they are referenced as inputs by a saved run.
 
 The full-pipeline run saves masks and depth arrays, but the segmentation-only `segments.jsonl`/manifest interface used by mode 4 is produced by mode 3.
 
@@ -144,14 +170,6 @@ The scheduled rate is not measured processing speed. A step can take several sec
 
 ## Saved result structure
 
-Each new test gets a separate run folder:
-
-`results/<scenario>/<recording>/<timestamp>_<id>_<test-type>/`
-
-For example:
-
-`results/apple-clutter/apple-clutter_0/20261125_150313_a135e8ca_full-pipeline/`
-
 A new full-pipeline run contains:
 
 | Folder | Contents |
@@ -167,7 +185,7 @@ A new full-pipeline run contains:
 
 Frame files use timestamps and message IDs to identify their source. Stage inference can be skipped, so not every folder necessarily has a file for every scheduled step.
 
-Detection-only runs save detection images, JSON, video and metrics in `object-detection/`, with run summaries in the run folder. Standalone segmentation, 3D and Kalman tests save their files in `segmentation/`, `3d-measurements/` or `kalman-only/` within their own runs.
+Detection-only runs save detection images, JSON, video and metrics in `object-detection/`, with run summaries in the run folder. Standalone segmentation, 3D and Kalman tests save their files directly in their own run folders under `segment/`, `depth-3d/` and `kalman/`.
 
 Older runs may lack masks or depth arrays because previous versions did not save them. Moving an older run into the new structure cannot recreate missing model outputs.
 
@@ -279,3 +297,12 @@ python rebuild_pipeline_videos.py --all --recompute-missing
 ```
 
 This optional step requires SAM2 and its model weights. Recomputed masks are stored in `segmentation-reconstructed` with provenance information; they are visualisation outputs, not the original timed masks. Rebuilding preserves source results and timing CSV files. It writes and validates a temporary video before replacing `pipeline.mp4`; older `detections.mp4` exports are retained.
+
+
+### Offline rotation tracking
+
+Run `python python-pipeline/start.py`, mode 2, to compute and filter PCA orientation with position. Mode 4 caches raw `rotation_matrix` measurements from masked organised sensor point clouds; mode 5 filters those measurements. Old caches without rotation remain usable for position but must be regenerated with mode 4 (or mode 2) to obtain rotation.
+
+Full runs save raw local-to-camera rotation matrices (principal axes in columns), filtered `orientation_xyzw`, `angular_velocity` in rad/s, and `rotation_mode` in `kalman/measurements.jsonl`. Kalman-only runs write quaternion and angular velocity columns to `kalman.csv`. Videos draw 8 cm local axes: X red, Y green, Z blue. Preparation and filtering costs are included in their existing timing stages.
+
+Only finite sensor points with positive Z are used (minimum 30). Axis signs are aligned with the previous prediction. Missing observations use prediction until the existing tracking reset; this is not a new measured orientation. PCA axes can still exchange order for similar dimensions and change with occlusion. This is a visible-surface orientation estimate, not validated full object pose. RGB/cloud registration must be verified before trusting it. The offline implementation uses columns for local-to-camera axes; the legacy ROS implementation passes PCA rows to its filter. The offline implementation does not copy that convention mismatch or the legacy rule that zeros angular velocity whenever it exceeds the low threshold.

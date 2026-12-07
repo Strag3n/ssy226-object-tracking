@@ -12,6 +12,33 @@ def font(size):
     return ImageFont.load_default()
 
 
+def draw_orientation(image, measurement):
+    """Draw 8 cm local PCA axes: X red, Y green, Z blue."""
+    q = measurement.get('orientation_xyzw')
+    point = measurement.get('filtered_position')
+    if point is None:
+        point = measurement.get('position')
+    if q is None or point is None:
+        return
+    from object_pose_estimator.rotation_tracker import _quat_to_R
+    rotation = _quat_to_R(np.asarray(q)[[3, 0, 1, 2]])
+    point = np.asarray(point, dtype=float)
+    K = np.asarray(measurement['K'])
+    if point[2] <= 0:
+        return
+    origin = K @ point
+    origin = tuple(origin[:2] / origin[2])
+    draw = ImageDraw.Draw(image)
+    for axis, color, label in zip(rotation.T, ('red', 'lime', 'dodgerblue'), 'XYZ'):
+        endpoint = point + 0.08 * axis
+        if endpoint[2] <= 0:
+            continue
+        pixel = K @ endpoint
+        pixel = tuple(pixel[:2] / pixel[2])
+        draw.line((origin, pixel), fill=color, width=3)
+        draw.text(pixel, label, fill=color, stroke_fill='black', stroke_width=1)
+
+
 def pipeline_overlay(image, mask, measurement, stage=None):
     """Keep detections on the input image; add mask and camera-projected positions."""
     view = image.convert('RGB').copy()
@@ -25,6 +52,7 @@ def pipeline_overlay(image, mask, measurement, stage=None):
                                Image.fromarray(edge.astype(np.uint8)*255))
     draw = ImageDraw.Draw(view)
     K = np.asarray(measurement['K'], dtype=float)
+    draw_orientation(view, measurement)
     status = []
     for key, label, color in [('position', '3D measurement', '#fb923c'),
                                ('filtered_position', 'Kalman', '#facc15')]:
@@ -44,7 +72,8 @@ def pipeline_overlay(image, mask, measurement, stage=None):
             draw.line((u,v-17,u,v+17), fill=color, width=2)
         else:
             draw.ellipse((u-4,v-4,u+4,v+4), fill=color, outline='black')
-    labels = [('SAM2 mask' if mask is not None else 'SAM2 mask: unavailable', '#22c55e'),
+    mask_source = measurement.get('mask_source', 'SAM2')
+    labels = [(f'{mask_source} mask' if mask is not None else f'{mask_source} mask: unavailable', '#22c55e'),
               ('3D measurement', '#fb923c'), ('Kalman estimate', '#facc15')]
     # Put information above the image, preserving every source-image pixel.
     canvas = Image.new('RGB', (view.width, view.height + 132), '#0f172a')
@@ -61,8 +90,10 @@ def pipeline_overlay(image, mask, measurement, stage=None):
     mode = measurement.get('kalman_mode','unknown')
     draw.text((8,y+22),f'State: {state} | Kalman: {mode}',font=font(13),fill='white')
     if stage:
-        text = ' | '.join(f'{label} {float(stage.get(key,0))/1000:.3f}s' for key,label in
-                         [('detection_ms','DINO'),('segmentation_ms','SAM'),('depth_ms','Depth'),('kalman_ms','KF')])
+        stages = ([('detection_ms', 'YOLO boxes + masks')] if mask_source == 'YOLO' else
+                  [('detection_ms', 'DINO'), ('segmentation_ms', 'SAM')])
+        stages += [('depth_ms', 'Depth'), ('kalman_ms', 'KF')]
+        text = ' | '.join(f'{label} {float(stage.get(key,0))/1000:.3f}s' for key,label in stages)
     else:
         text = ' | '.join(status)
     draw.text((8,y+44),text,font=font(12),fill='#cbd5e1')

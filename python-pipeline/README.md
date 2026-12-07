@@ -68,13 +68,16 @@ Open `start.py` in VS Code, choose a recording, then select a test.
 
 Every test records timing automatically. The summary in the terminal shows the stage time and the total processing and export time. Model load time is reported separately in the saved results where applicable.
 
-| Option | Input | New output under `baseline/results/` |
+| Option | Input | Output or report |
 | --- | --- | --- |
-| 1. Object detection | Extracted RGB frames | `detection/<run>/<recording>/` with annotated images, detection JSON, video and timings |
-| 2. Full pipeline | Extracted RGB frames, point clouds and camera calibration | `full-pipeline/<recording>/<run>/` with detections, `measurements.jsonl`, video and stage timings |
-| 3. Segmentation only | Saved detections from 1 or 2 for the selected recording, plus its RGB frames | `segmentation/<recording>/<run>/` with `masks/`, `segments.jsonl` and a manifest |
-| 4. Estimate 3D positions for Kalman | Saved masks from 3, source detections, and recorded images, clouds and calibration | `3d-measurements/<recording>/<run>/` with raw XYZ measurements, masks and a timing summary in `manifest.json` |
-| 5. Kalman only | Saved 3D measurements from 4 or 2 | `kalman-only/<recording>/<run>/` with `kalman.csv`, `metrics.json` and `kalman.mp4` |
+| 1. Object detection | Extracted RGB frames | `detect/` runs with annotated images, detection JSON, video and timings |
+| 2. Full pipeline | Extracted RGB frames, point clouds and camera calibration | `full/` runs with detections, `measurements.jsonl`, video and stage timings |
+| 3. Segmentation only | Saved detections from 1 or 2 for the selected recording, plus its RGB frames | `segment/` runs with `masks/`, `segments.jsonl` and a manifest |
+| 4. Estimate 3D positions for Kalman | Saved masks from 3, source detections, and recorded images, clouds and calibration | `depth-3d/` runs with raw XYZ measurements, masks and a timing summary in `manifest.json` |
+| 5. Kalman only | Saved 3D measurements from 4 or 2 | `kalman/` runs with `kalman.csv`, `metrics.json` and `kalman.mp4` |
+| 6. Compare saved runs | Two comparable runs from the selected recording | Timing and output comparisons in the terminal |
+
+New runs follow `results/<scenario>/<stage>/<models>/<run>/`. The top-level `run.json` in each run records configuration and source paths. See the [experiment guide](../README.md#results-and-experiments) for the naming scheme.
 
 Use **1 ? 3 ? 4 ? 5** for separate stages. Use **2 ? 5** to replay Kalman on the raw 3D measurements of a full run. The menu lists saved inputs matching the selected recording, including compatible older runs. Only completed upstream runs are offered. Kalman replay loads no models. Its video uses the original RGB images and overlays the measured and filtered estimates.
 
@@ -101,11 +104,25 @@ Original helper/filter code is source-verified. Real SAM2/Depth Anything prepara
 
 Run start.py, choose one recording, then select **2. Full pipeline**. It runs detection, SAM2, 3D preparation and positional Kalman at the offline 5 Hz rate. `MAX_MESSAGES` limits source RGB frames before scheduling. `MAX_STEPS` in `object_pose_estimator/offline_runner.py` caps scheduled steps.
 
-Results are under `baseline/results/full-pipeline/<recording>/<run>/`. Each run includes stage_timings.csv, timing_summary.json, measurements.jsonl and detections.mp4. CSV reports input loading, detection, SAM2, depth-model inference, other 3D/occlusion calculations, each positional Kalman call, export and per-step end-to-end time. Kalman mode identifies initialization, update, predict-only, waiting and reset. The depth execution flag shows when depth inference ran.
+Results are under `results/<scenario>/full/<models>/<run>/`. Each run includes stage_timings.csv, timing_summary.json, measurements.jsonl and detections.mp4. CSV reports input loading, detection, SAM2, depth-model inference, other 3D/occlusion calculations, each positional Kalman call, export and per-step end-to-end time. Kalman mode identifies initialization, update, predict-only, waiting and reset. The depth execution flag shows when depth inference ran.
 
 Model loading is timed separately. There is no hidden warmup or dropped measurement: the first full processed frame is saved as a cold-start measurement. JSON gives mean, median and p95 for all frames and separately excluding the first frame. GPU synchronization is used for timed model calls. Stage averages include genuine skipped stages as zero and should be read alongside depth_executed_frames and Kalman mode counts. Video Detection Hz describes the DINO stage only; the overlay lists other stage durations.
 
 For baseline, use MODEL_INPUT_SHORT_EDGE=None. This measures the currently implemented offline position pipeline. It does not include the original rotation filter or grasp/TF handling, and it is not the real-time latest-frame experiment discussed earlier. Cloud registration remains an unverified original assumption. Full model execution is still to be verified on the user's installed models; tests can check orchestration with stub models independently.
+
+## Run the full pipeline with YOLO26n-seg
+
+Install the optional dependency in the same Python environment that runs `start.py`:
+
+```powershell
+python -m pip install "ultralytics>=8.4.0"
+```
+
+In `start.py`, choose a recording and select **7. Full pipeline with YOLO instance segmentation**. The first run downloads `yolo26n-seg.pt` if needed. This mode feeds YOLO boxes and the highest-confidence usable mask into the existing 3D position, PCA rotation and Kalman pipeline.
+
+The pretrained weights support apple, banana and cup. The mug scenarios use the cup class. Box scenarios need custom segmentation weights configured via `YOLO_SEG_MODEL`, or option 2 with Grounding DINO and SAM2.
+
+For comparison, run options **2** and **7** on the same recording with the same frame limit. In option 7, `detection_ms` includes the joint inference and mask extraction. `segmentation_ms` records the time to hand the resulting mask to 3D preparation.
 
 ## Visualize completed timing tests
 

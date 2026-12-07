@@ -11,15 +11,14 @@ from typing import Iterator
 
 import numpy as np
 from PIL import Image
-from datetime import datetime
 import json
 import csv
 from pathlib import Path
 from time import perf_counter
-from uuid import uuid4
 import os
 
 from object_pose_estimator.observation_models import ObjectDetector
+from object_pose_estimator.result_layout import complete_run, new_run
 from video import TestVideo, source_timing, performance_summary
 
 
@@ -30,6 +29,7 @@ RECORDING = None  # None = choose ONE test from a menu; or set 'apple-clutter'.
 MAX_MESSAGES = None  # None = all RGB frames; or e.g. 10 for a quick trial.
 RGB_TOPIC = '/head_front_camera/rgb/image_raw'
 GDINO_MODEL = 'IDEA-Research/grounding-dino-tiny'
+YOLO_SEG_MODEL = 'yolo26n-seg.pt'
 CONFIDENCE = 0.25  # Original ObjectSegmenter constructor default.
 DEVICE = None  # Original automatic selection: CUDA, MPS, CPU.
 # BASELINE: preserve the original model processor resolution.
@@ -52,6 +52,7 @@ CATEGORIES_BY_SCENARIO = {
     'mug-rotation': ['mug'],
 }
 OUTPUT_FOLDER = PROJECT_FOLDER / 'results'
+EXPERIMENT_LABEL = None  # Optional, e.g. 'tiny-higher-sam-threshold'.
 WARMUP_FRAMES = 1  # Extra inference before timing each recording; not video frames.
 OPEN_VIDEO_WHEN_DONE = True  # Open the first completed video on Windows.
 # ================================================================
@@ -249,31 +250,38 @@ def main():
     if recording is None:
         return
     print('1. Object detection only')
-    print('2. Full pipeline (all stages)')
+    print('2. Full pipeline (position + PCA rotation tracking)')
     print('3. Segmentation only (from saved detections)')
-    print('4. Estimate 3D positions for Kalman (from saved masks and depth data)')
-    print('5. Kalman only (from saved 3D measurements)')
-    print('Timing is recorded for every test.')
+    print('4. Estimate 3D positions + PCA rotation (from saved masks and depth data)')
+    print('5. Kalman position + rotation (rotation requires a new measurement cache)')
+    print('6. Compare saved runs')
+    print('7. Full pipeline with YOLO instance segmentation')
+    print('Options 1-5 and 7 save timing results.')
     while True:
-        test_mode = input('Test type (1-5, q to quit): ').strip().lower()
+        test_mode = input('Test type (1-7, q to quit): ').strip().lower()
         if test_mode == 'q':
             return
-        if test_mode in ('1', '2', '3', '4', '5'):
+        if test_mode in ('1', '2', '3', '4', '5', '6', '7'):
             break
+    if test_mode == '6':
+        from object_pose_estimator.run_comparison import compare_saved_runs
+        compare_saved_runs(OUTPUT_FOLDER, recording.name)
+        return
     if test_mode != '1':
         from object_pose_estimator import offline_runner
-        if test_mode == '2':
-            offline_runner.full_pipeline_test(recording, sys.modules[__name__])
+        if test_mode in ('2', '7'):
+            offline_runner.full_pipeline_test(recording, sys.modules[__name__], use_yolo=test_mode == '7')
             return
-        source = offline_runner.select_stage_input(recording, test_mode)
+        source = offline_runner.select_stage_input(recording, test_mode, results_folder=OUTPUT_FOLDER)
         if source is None:
             return
+        output_settings = dict(results_folder=OUTPUT_FOLDER, label=EXPERIMENT_LABEL)
         if test_mode == '3':
-            offline_runner.segment_saved(recording, source)
+            offline_runner.segment_saved(recording, source, **output_settings)
         elif test_mode == '4':
-            offline_runner.prepare_cache(recording=recording, segments_folder=source)
+            offline_runner.prepare_cache(recording=recording, segments_folder=source, **output_settings)
         else:
-            offline_runner.replay_filter(source, recording=recording)
+            offline_runner.replay_filter(source, recording=recording, **output_settings)
         return
     selected = [recording]
     model_start = perf_counter()
@@ -281,8 +289,14 @@ def main():
     print(f'Model device: {detector.device}', flush=True)
     detector.configure_cpu(MODEL_INPUT_SHORT_EDGE, CPU_THREADS)
     model_load_seconds = perf_counter() - model_start
-    run_folder = OUTPUT_FOLDER / recording.name / (datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + uuid4().hex[:8] + '_detection')
-    run_folder.mkdir(parents=True, exist_ok=False)
+    run_folder = new_run(
+        OUTPUT_FOLDER, 'detection', recording.name, models={'detector': detector.model_id},
+        label=EXPERIMENT_LABEL, sources={'recording_index': recording.index_path},
+        settings=dict(device=detector.device, detection_confidence=detector.confidence,
+                      detection_input_short_edge=MODEL_INPUT_SHORT_EDGE, cpu_threads=CPU_THREADS,
+                      max_messages=MAX_MESSAGES, warmup_frames=WARMUP_FRAMES,
+                      object_categories=CATEGORIES_BY_SCENARIO.get(recording.name.split('/')[0], OBJECT_CATEGORIES)),
+    )
     print(f'Test output: {run_folder}', flush=True)
     summaries = []
     for recording in selected:
@@ -296,6 +310,7 @@ def main():
             writer = csv.DictWriter(handle, fieldnames=columns, extrasaction='ignore')
             writer.writeheader()
             writer.writerows(summaries)
+    complete_run(run_folder)
     print('Finished. Detection fraction is not accuracy: no ground-truth evaluation was performed.', flush=True)
     if OPEN_VIDEO_WHEN_DONE and os.name == 'nt' and summaries:
         try:

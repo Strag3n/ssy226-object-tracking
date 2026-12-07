@@ -9,8 +9,6 @@ import sys
 sys.dont_write_bytecode = True
 from pathlib import Path, PureWindowsPath
 from bisect import bisect_right
-from datetime import datetime
-from uuid import uuid4
 from time import perf_counter
 import json
 import csv
@@ -19,6 +17,8 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .constants import (
+    DA_SCALE_CLIP,
+    DA_SCALE_EMA_ALPHA,
     DEPTH_MODEL,
     ESTIMATION_RATE_HZ,
     FULL_OCCLUSION_THRESHOLD,
@@ -36,7 +36,9 @@ from .constants import (
     VELOCITY_ZERO_THRESH,
 )
 from .kalman_tracker import KalmanTracker
+from .offline_rotation import measure_rotation, filter_rotation
 from .occlusion_state_machine import OcclusionStateMachine, TrackingState
+from .result_layout import complete_run, describe_run, new_run
 from .pose_helpers import (
     _correct_centroid_partial_occ,
     _select_z,
@@ -111,7 +113,7 @@ def synchronize_device(device):
 class PositionPreparation:
     """Offline positional portion of the original pose estimator.
 
-    No rotation/gripper/TF tracking is claimed here. Saved measurements are
+    PCA orientation is measured here; no gripper/TF tracking. Measurements are
     in the recorded camera frame, which may move when the robot moves.
     """
     def __init__(self, device=DEVICE, *, use_saved_masks=False):
@@ -119,7 +121,7 @@ class PositionPreparation:
         self.segmenter = None if use_saved_masks else make_segmenter(device)
         from .depth_estimator import DepthEstimator
 
-        self.depth = DepthEstimator(device=device)
+        self.depth = DepthEstimator(model_id=DEPTH_MODEL, device=device)
         self.state_machine = OcclusionStateMachine(PARTIAL_OCCLUSION_THRESHOLD, FULL_OCCLUSION_THRESHOLD)
         self._ref_mask_area = 0
         self._ref_z = self._last_z = None
@@ -199,10 +201,13 @@ class PositionPreparation:
                 self.occluded_since = None
         if position is not None and not np.isfinite(position).all():
             raise ValueError('Original position calculation returned NaN/Inf; refusing to cache invalid measurements')
+        rotation = measure_rotation(xyz, mask) if succeeded and state in (
+            TrackingState.TRACKING, TrackingState.PARTIALLY_OCCLUDED) else None
         self.last_timings = dict(segmentation_ms=segmentation_ms, depth_ms=depth_ms,
                                  position_occlusion_ms=max(0.0, (perf_counter()-remaining_start)*1000-depth_ms),
                                  depth_executed=depth_executed)
-        return dict(position=position.tolist() if position is not None else None,
+        return dict(rotation_matrix=rotation, orientation_frame='camera',
+                    position=position.tolist() if position is not None else None,
                     occlusion_ratio=float(occlusion_ratio), state=state.name, reset=reset,
                     sam_score=sam_score, z_pointcloud=z_pc, z_depth_anything=z_da,
                     z_selected=z_selected, depth_source=depth_source), mask
@@ -214,17 +219,37 @@ def latest_row(rows, timestamp):
     return rows[index] if index >= 0 else None
 
 
-def detection_provenance(folder):
-    path = folder / 'metrics.json'
-    if not path.exists():
-        path = folder.parent / 'timing' / 'timing_summary.json'
-    if not path.exists():
-        path = folder.parents[1] / 'timing_summary.json'
-    metrics = json.loads(path.read_text()) if path.exists() else {}
+def detection_provenance(folder, first_detection):
+    paths = (folder / 'metrics.json', folder.parent / 'timing' / 'timing_summary.json',
+             folder.parent.parent / 'timing_summary.json')
+    metrics = next((json.loads(path.read_text(encoding='utf-8')) for path in paths if path.is_file()), {})
     key = 'configured_model_input_short_edge'
     status = ('unknown' if key not in metrics else
               'original_preprocessing' if metrics[key] is None else 'modified_preprocessing')
-    return dict(resolution_status=status, configured_model_input_short_edge=metrics.get(key))
+    return dict(resolution_status=status, configured_model_input_short_edge=metrics.get(key),
+                model=first_detection.get('model') or metrics.get('detection_model') or metrics.get('model'),
+                device=first_detection.get('device') or metrics.get('device'),
+                confidence=first_detection.get('confidence_threshold', metrics.get('confidence')),
+                object_categories=first_detection.get('object_categories'))
+
+
+def segmentation_settings():
+    return dict(segmentation_size=[SEGMENTATION_WIDTH, SEGMENTATION_HEIGHT],
+                min_sam_score=MIN_SAM_SCORE, min_mask_area_px=MIN_MASK_AREA_PX)
+
+
+def position_settings():
+    return dict(partial_occlusion_threshold=PARTIAL_OCCLUSION_THRESHOLD,
+                full_occlusion_threshold=FULL_OCCLUSION_THRESHOLD,
+                max_occluded_age_s=MAX_OCCLUDED_AGE_S,
+                depth_scale_alpha=DA_SCALE_EMA_ALPHA, depth_scale_clip=DA_SCALE_CLIP)
+
+
+def filter_settings():
+    from .offline_rotation import rotation_settings
+    return dict(**rotation_settings(), dt=1 / ESTIMATION_RATE_HZ, process_noise_pos=PROCESS_NOISE_POSITION,
+                process_noise_vel=PROCESS_NOISE_VELOCITY, measurement_noise=MEASUREMENT_NOISE_POSITION,
+                occlusion_r_scale=OCCLUSION_R_SCALE, velocity_zero_thresh=VELOCITY_ZERO_THRESH)
 
 
 def make_segmenter(device):
@@ -234,23 +259,42 @@ def make_segmenter(device):
                      SEGMENTATION_HEIGHT, MIN_SAM_SCORE, MIN_MASK_AREA_PX)
 
 
-def segment_saved(recording, folder):
+def segment_saved(recording, folder, *, results_folder=DETECTION_FOLDER, label=None):
     saved = load_saved(folder)
     if saved[0]['recording'] != recording.name:
         raise ValueError('Saved detections belong to a different recording.')
+    detection_setup = detection_provenance(folder, saved[0])
+    source_timing = folder.parent / 'timing' / 'stage_timings.csv'
+    if source_timing.is_file():
+        # A full run already sampled the RGB stream. Replay its exact schedule.
+        by_message = {int(row['message_id']): row for row in saved}
+        with source_timing.open(newline='', encoding='utf-8') as handle:
+            samples = [(int(row['timestamp_ns']), by_message[int(row['source_message_id'])])
+                       for row in csv.DictReader(handle)]
+        if MAX_STEPS is not None:
+            samples = samples[:MAX_STEPS]
+    else:
+        samples = timer_samples(saved)
     frames = {(int(row['message_id']), int(row['bag_timestamp_ns'])): row for row in recording.rows}
+    print(f'Segmentation: loading {SAM2_MODEL} on {DEVICE} ({len(samples)} steps)', flush=True)
     load_start = perf_counter()
     segmenter = make_segmenter(DEVICE)
     model_load_seconds = perf_counter() - load_start
-    output = new_run(DETECTION_FOLDER, 'segmentation', recording.name)
+    output = new_run(
+        results_folder, 'segmentation', recording.name, label=label,
+        models={'detector': detection_setup['model'], 'segmenter': SAM2_MODEL},
+        settings=dict(device=DEVICE, rate_hz=ESTIMATION_RATE_HZ, max_steps=MAX_STEPS,
+                      detection=detection_setup, **segmentation_settings()),
+        sources={'detections': folder, 'recording_index': recording.index_path},
+    )
     masks = output / 'masks'
     masks.mkdir()
-    samples = timer_samples(saved)
     masks_written = 0
     durations = []
     wall_start = perf_counter()
+    print(f'Segmentation 0/{len(samples)}', flush=True)
     with (output / 'segments.jsonl').open('w', encoding='utf-8') as handle:
-        for tick, frame in samples:
+        for number, (tick, frame) in enumerate(samples, 1):
             key = frame['message_id'], frame['bag_timestamp_ns']
             image = recording.load(frames[key])
             synchronize_device(DEVICE)
@@ -268,22 +312,17 @@ def segment_saved(recording, folder):
                 timestamp_ns=tick, message_id=key[0], bag_timestamp_ns=key[1],
                 mask=mask_file, bbox=np.asarray(bbox).tolist() if bbox is not None else None,
                 sam_score=score, segmentation_ms=duration), allow_nan=False) + '\n')
+            print(f'Segmentation {number}/{len(samples)} | {duration / 1000:.2f} s', flush=True)
     wall_seconds = perf_counter() - wall_start
     (output / 'manifest.json').write_text(json.dumps(dict(
         status='complete', recording=recording.name, source_detection_folder=str(folder.resolve()),
         dt=1/ESTIMATION_RATE_HZ, sam_model=SAM2_MODEL, frames=len(samples),
+        detection_model=detection_setup['model'], device=DEVICE,
         frames_with_masks=masks_written, model_load_seconds=model_load_seconds,
         segmentation_ms=timing_stats(durations), end_to_end_seconds=wall_seconds), indent=2), encoding='utf-8')
+    complete_run(output)
     print(f'Segmentation: {np.mean(durations):.2f} ms/frame | processing and export: {wall_seconds:.2f} s')
     print(f'Segmentation output: {output}')
-    return output
-
-
-def new_run(root, stage, recording):
-    run = datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + uuid4().hex[:8]
-    run_folder = root / recording / (run + '_' + stage)
-    output = run_folder if stage == 'full-pipeline' else run_folder / stage
-    output.mkdir(parents=True, exist_ok=False)
     return output
 
 
@@ -294,18 +333,21 @@ def timing_stats(durations):
                 p95_ms=float(np.percentile(durations, 95)))
 
 
-def prepare_cache(folder=None, *, recording=None, segments_folder=None):
+def prepare_cache(folder=None, *, recording=None, segments_folder=None, results_folder=DETECTION_FOLDER,
+                  label=None):
     segments = None
+    sam_model = SAM2_MODEL
     if segments_folder is not None:
         manifest = json.loads((segments_folder / 'manifest.json').read_text(encoding='utf-8'))
         if manifest['status'] != 'complete' or not np.isclose(manifest['dt'], 1 / ESTIMATION_RATE_HZ):
             raise ValueError('Choose a completed segmentation run at the current sampling rate.')
         folder = Path(manifest['source_detection_folder'])
+        sam_model = manifest.get('sam_model')
         segments = {row['timestamp_ns']: row for row in (
             json.loads(line) for line in (segments_folder / 'segments.jsonl').read_text(
                 encoding='utf-8').splitlines())}
     saved = load_saved(folder)
-    detection_setup = detection_provenance(folder)
+    detection_setup = detection_provenance(folder, saved[0])
     if REQUIRE_BASELINE and detection_setup['resolution_status'] != 'original_preprocessing':
         raise ValueError('Strict baseline mode: rerun detection with MODEL_INPUT_SHORT_EDGE=None, or set REQUIRE_BASELINE=False for experiments.')
     print(f"Detection resolution: {detection_setup['resolution_status']}", flush=True)
@@ -331,13 +373,21 @@ def prepare_cache(folder=None, *, recording=None, segments_folder=None):
     load_start = perf_counter()
     model = PositionPreparation(use_saved_masks=segments is not None)
     model_load_seconds = perf_counter() - load_start
-    output = new_run(DETECTION_FOLDER, '3d-measurements', name)
+    output = new_run(
+        results_folder, '3d-measurements', name, label=label,
+        models={'detector': detection_setup['model'], 'segmenter': sam_model, 'depth': DEPTH_MODEL},
+        settings=dict(device=model.device, rate_hz=ESTIMATION_RATE_HZ, max_steps=MAX_STEPS,
+                      detection=detection_setup, category=category, **position_settings(),
+                      **(segmentation_settings() if segments is None else {})),
+        sources={'detections': folder, 'segmentation': segments_folder, 'recording_index': recording.index_path},
+    )
     manifest = dict(status='preparing', source_detection_folder=str(folder.resolve()), recording=name,
                     detection_preprocessing=detection_setup,
-                    category=category, sam_model=SAM2_MODEL, depth_model=DEPTH_MODEL,
+                    category=category, detection_model=detection_setup['model'], sam_model=sam_model,
+                    depth_model=DEPTH_MODEL,
                     source_segmentation_folder=str(segments_folder) if segments_folder else None,
                     dt=1/ESTIMATION_RATE_HZ, sampling='5Hz timer, latest available saved RGB/cloud; bag-time causal',
-                    gripper_available=False, rotation_included=False, wall_time_equivalence=False,
+                    gripper_available=False, rotation_included=True, wall_time_equivalence=False,
                     cloud_registration_verified=False, cloud_alignment="same pixel indexing as original; registration assumed",
                     frame_id=None, parameters=dict(process_noise_pos=PROCESS_NOISE_POSITION,
                     process_noise_vel=PROCESS_NOISE_VELOCITY, measurement_noise=MEASUREMENT_NOISE_POSITION))
@@ -347,11 +397,14 @@ def prepare_cache(folder=None, *, recording=None, segments_folder=None):
     written = 0
     step_durations = []
     depth_durations = []
-    samples = timer_samples(saved)
-    if segments is not None:
+    if segments is None:
+        samples = timer_samples(saved)
+    else:
         saved_by_key = {(row['message_id'], row['bag_timestamp_ns']): row for row in saved}
         samples = [(tick, saved_by_key[row['message_id'], row['bag_timestamp_ns']])
                    for tick, row in sorted(segments.items())]
+        if MAX_STEPS is not None:
+            samples = samples[:MAX_STEPS]
     wall_start = perf_counter()
     with (output/'measurements.jsonl').open('w',encoding='utf-8') as handle:
         for number, (tick, frame) in enumerate(samples, 1):
@@ -366,7 +419,7 @@ def prepare_cache(folder=None, *, recording=None, segments_folder=None):
                 camera_frame = info.data['frame_id']
                 if K[0,0] <= 0 or K[1,1] <= 0:
                     raise ValueError('Invalid camera intrinsics')
-            rgb_path = next((DATA_FOLDER / name / r['file'] for r in recording.rows
+            rgb_path = next((recording.index_path.parent / r['file'] for r in recording.rows
                              if int(r['message_id'])==frame['message_id']), None)
             if rgb_path is None:
                 raise FileNotFoundError('Saved image cannot be matched to extracted index')
@@ -420,12 +473,18 @@ def prepare_cache(folder=None, *, recording=None, segments_folder=None):
                     depth_ms=timing_stats(depth_durations), depth_executed_frames=len(depth_durations),
                     end_to_end_seconds=wall_seconds)
     (output/'manifest.json').write_text(json.dumps(manifest,indent=2))
+    complete_run(output)
     print(f'3D positions: {np.mean(step_durations):.2f} ms/frame | processing and export: {wall_seconds:.2f} s')
     print(f'3D measurements cached: {output}\nChoose Kalman only in start.py to replay them.')
     return output
 
 
 def filter_step(tracker, row):
+    filter_rotation(tracker, row)
+    return position_filter_step(tracker, row)
+
+
+def position_filter_step(tracker, row):
     """Original positional initialize/predict/update/reset decisions."""
     if row['reset']:
         tracker.reset()
@@ -447,7 +506,7 @@ def filter_step(tracker, row):
     return None, 'waiting'
 
 
-def replay_filter(folder, *, recording=None):
+def replay_filter(folder, *, recording=None, results_folder=DETECTION_FOLDER, label=None):
     import cv2
     manifest_path = folder / 'manifest.json'
     if manifest_path.exists():
@@ -457,7 +516,7 @@ def replay_filter(folder, *, recording=None):
         if not summary_path.is_file():
             summary_path = folder.parent / 'timing' / 'timing_summary.json'
         summary = json.loads(summary_path.read_text(encoding='utf-8'))
-        manifest = dict(status='complete', recording=summary['recording'], dt=summary['kalman_dt'])
+        manifest = dict(summary, status='complete', dt=summary['kalman_dt'])
     if manifest['status'] != 'complete':
         raise ValueError('Choose a completed cache')
     if not np.isclose(manifest['dt'],1/ESTIMATION_RATE_HZ):
@@ -465,7 +524,15 @@ def replay_filter(folder, *, recording=None):
     rows = [json.loads(line) for line in (folder/'measurements.jsonl').read_text().splitlines()]
     if not rows:
         raise ValueError('Empty measurement cache')
-    output = new_run(DETECTION_FOLDER, 'kalman-only', manifest['recording'])
+    models = dict(
+        detector=manifest.get('detection_model') or manifest.get('detection_preprocessing', {}).get('model'),
+        segmenter=manifest.get('sam_model'), depth=manifest.get('depth_model'),
+    )
+    output = new_run(
+        results_folder, 'kalman-only', manifest['recording'], label=label, models=models,
+        settings=filter_settings(), sources={'measurements': folder,
+                                             'recording_index': recording.index_path if recording else None},
+    )
     index = ({Path(row['file']).name: recording.index_path.parent / row['file']
               for row in recording.rows} if recording is not None else {})
     tracker = KalmanTracker(1/ESTIMATION_RATE_HZ, PROCESS_NOISE_POSITION,
@@ -474,7 +541,8 @@ def replay_filter(folder, *, recording=None):
     elapsed_filter = 0.0
     wall_start=perf_counter()
     fields=['timestamp_ns','state','mode','occlusion_ratio','measured_x','measured_y','measured_z',
-            'filtered_x','filtered_y','filtered_z','vx','vy','vz','filter_ms']
+            'filtered_x','filtered_y','filtered_z','vx','vy','vz','filter_ms',
+            'rotation_mode','qx','qy','qz','qw','wx','wy','wz']
     try:
         with (output/'kalman.csv').open('w',newline='') as handle:
             csv_writer=csv.DictWriter(handle,fieldnames=fields)
@@ -490,12 +558,17 @@ def replay_filter(folder, *, recording=None):
                     for j,axis in enumerate('xyz'):
                         record[f'{prefix}_{axis}']=float(point[j]) if point is not None else ''
                 record.update(dict(zip(('vx','vy','vz'),tracker.get_velocity())))
+                record['rotation_mode'] = row['rotation_mode']
+                record.update(dict(zip(('qx','qy','qz','qw'), row['orientation_xyzw'] or ['']*4)))
+                record.update(dict(zip(('wx','wy','wz'), row['angular_velocity'] or ['']*3)))
                 csv_writer.writerow(record)
                 image_path = index.get(PureWindowsPath(row['image']).name, Path(row['image']))
                 with Image.open(image_path) as source:
                     image=source.convert('RGB')
                 draw=ImageDraw.Draw(image)
                 K=np.array(row['K'])
+                from pipeline_visualization import draw_orientation
+                draw_orientation(image, dict(row, filtered_position=filtered))
                 for point,color,label in [(row['position'],'red','Measured 3D'),(filtered,'lime','Kalman 3D')]:
                     if point is not None and point[2]>0:
                         u=K[0,0]*point[0]/point[2]+K[0,2]
@@ -520,13 +593,14 @@ def replay_filter(folder, *, recording=None):
                  actual_model_calls=0,accuracy_evaluated=False,
                  detection_preprocessing=manifest.get('detection_preprocessing', {'resolution_status':'unknown'}))
     (output/'metrics.json').write_text(json.dumps(summary,indent=2))
+    complete_run(output)
     print(f'Kalman: {elapsed_filter * 1000 / len(rows):.3f} ms/step | '
           f'processing and export: {summary["end_to_end_seconds"]:.2f} s\nVideo: {output/"kalman.mp4"}')
     return output
 
 
-def select_stage_input(recording, mode):
-    root = DETECTION_FOLDER
+def select_stage_input(recording, mode, *, results_folder=DETECTION_FOLDER):
+    root = results_folder.resolve()
     candidates = set()
     if mode == '3':
         for path in root.rglob('*.json'):
@@ -550,19 +624,26 @@ def select_stage_input(recording, mode):
                     for folder in (path.parent, path.parent.parent / 'kalman'):
                         if (folder / 'measurements.jsonl').is_file():
                             candidates.add(folder)
-    if not candidates:
+    options = []
+    for path in sorted(candidates):
+        run = describe_run(path, root)
+        if run and run.get('status') != 'complete':
+            continue
+        name = path.relative_to(root).as_posix()
+        if run.get('label'):
+            name += f" | {run['label']}"
+        options.append((name, path))
+    if not options:
         prerequisite = {'3': '1 (detection) or 2 (full pipeline)',
                         '4': '3 (segmentation)', '5': '4 (3D measurements) or 2 (full pipeline)'}[mode]
         print(f'No saved input for {recording.name}. Run option {prerequisite} for this recording first.')
         return None
-    return choose([(path.relative_to(DATA_FOLDER.parent.parent).as_posix(), path)
-                   for path in sorted(candidates)], 'saved input run')
+    return choose(options, 'saved input run')
 
 
-def full_pipeline_test(recording, settings):
-    """Timed single-recording offline test. No realtime/rotation claim."""
-    from .observation_models import ObjectDetector
-    from dataclasses import replace
+def full_pipeline_test(recording, settings, *, use_yolo=False):
+    """Timed offline position and PCA orientation tracking; no realtime claim."""
+    from .observation_models import ObjectDetector, YoloSegmenter
     from video import TestVideo
     raw = [dict(r, bag_timestamp_ns=int(r['bag_timestamp_ns'])) for r in recording.rows
            if r['topic']==settings.RGB_TOPIC]
@@ -577,14 +658,34 @@ def full_pipeline_test(recording, settings):
         raise ValueError('Point clouds and camera calibration are required')
     categories = settings.CATEGORIES_BY_SCENARIO.get(recording.name.split('/')[0],settings.OBJECT_CATEGORIES)
     load_start=perf_counter()
-    detector=ObjectDetector(settings.GDINO_MODEL,settings.CONFIDENCE,settings.DEVICE,categories)
-    detector.configure_cpu(settings.MODEL_INPUT_SHORT_EDGE,settings.CPU_THREADS)
+    if use_yolo:
+        detector = YoloSegmenter(settings.YOLO_SEG_MODEL, settings.CONFIDENCE,
+                                 settings.DEVICE, categories, MIN_MASK_AREA_PX)
+        if detector.device == 'cpu' and settings.CPU_THREADS is not None:
+            import torch
+            torch.set_num_threads(settings.CPU_THREADS)
+        segmentation_config = dict(min_mask_area_px=MIN_MASK_AREA_PX)
+    else:
+        detector = ObjectDetector(settings.GDINO_MODEL, settings.CONFIDENCE, settings.DEVICE, categories)
+        detector.configure_cpu(settings.MODEL_INPUT_SHORT_EDGE, settings.CPU_THREADS)
+        segmentation_config = segmentation_settings()
+    segmenter_model = detector.model_id if use_yolo else SAM2_MODEL
+    input_short_edge = None if use_yolo else settings.MODEL_INPUT_SHORT_EDGE
     detection_load=perf_counter()-load_start
     load_start=perf_counter()
-    preparation=PositionPreparation(detector.device)
+    preparation=PositionPreparation(detector.device, use_saved_masks=use_yolo)
     preparation_load=perf_counter()-load_start
     tracker=KalmanTracker(1/ESTIMATION_RATE_HZ,PROCESS_NOISE_POSITION,PROCESS_NOISE_VELOCITY,MEASUREMENT_NOISE_POSITION)
-    output = new_run(settings.OUTPUT_FOLDER, 'full-pipeline', recording.name)
+    output = new_run(
+        settings.OUTPUT_FOLDER, 'full-pipeline', recording.name, label=settings.EXPERIMENT_LABEL,
+        models={'detector': detector.model_id, 'segmenter': segmenter_model, 'depth': DEPTH_MODEL},
+        settings=dict(device=detector.device, detection_confidence=detector.confidence,
+                      detection_input_short_edge=input_short_edge, joint_detection_segmentation=use_yolo,
+                      cpu_threads=settings.CPU_THREADS, object_categories=categories,
+                      rate_hz=ESTIMATION_RATE_HZ, max_messages=settings.MAX_MESSAGES, max_steps=MAX_STEPS,
+                      **segmentation_config, **position_settings(), **filter_settings()),
+        sources={'recording_index': recording.index_path},
+    )
     for name in ('object-detection', 'segmentation', 'depth-model', '3d-occlusion', 'kalman', 'timing', 'video', 'plots'):
         (output / name).mkdir(exist_ok=True)
     video=None
@@ -619,10 +720,16 @@ def full_pipeline_test(recording, settings):
                 load_ms=(perf_counter()-frame_start)*1000
                 detector.synchronize()
                 start=perf_counter()
-                detected=detector(image)
+                if use_yolo:
+                    detected, saved_mask = detector(image)
+                else:
+                    detected, saved_mask = detector(image), None
                 detector.synchronize()
                 detection_ms=(perf_counter()-start)*1000
-                measurement,mask=preparation.measure(image.data,detected.detections,xyz,K,tick)
+                measurement,mask=preparation.measure(image.data,detected.detections,xyz,K,tick,
+                                                     saved_mask=saved_mask)
+                if use_yolo:
+                    measurement['mask_source'] = 'YOLO'
                 stage=dict(preparation.last_timings)
                 start=perf_counter()
                 filtered,mode=filter_step(tracker,measurement)
@@ -660,7 +767,9 @@ def full_pipeline_test(recording, settings):
                 csvwriter.writerow(item)
                 handle.flush()
                 timings.append(item)
-                print(f"{number}/{len(samples)} | DINO {detection_ms/1000:.2f}s | SAM {stage['segmentation_ms']/1000:.2f}s | depth {stage['depth_ms']/1000:.2f}s | Kalman {kalman_ms:.3f}ms ({mode})",flush=True)
+                observation_time = (f'YOLO boxes + masks {detection_ms/1000:.2f}s' if use_yolo else
+                                    f"DINO {detection_ms/1000:.2f}s | SAM {stage['segmentation_ms']/1000:.2f}s")
+                print(f"{number}/{len(samples)} | {observation_time} | depth {stage['depth_ms']/1000:.2f}s | Kalman {kalman_ms:.3f}ms ({mode})",flush=True)
     finally:
         if video is not None:
             video.close()
@@ -672,19 +781,25 @@ def full_pipeline_test(recording, settings):
                          median_ms=float(np.median([r[key] for r in items])),
                          p95_ms=float(np.percentile([r[key] for r in items],95))) for key in columns} if items else {}
     summary=dict(recording=recording.name,frames=len(timings),device=detector.device,
-                 configured_model_input_short_edge=settings.MODEL_INPUT_SHORT_EDGE,
-                 detection_model=settings.GDINO_MODEL,sam_model=SAM2_MODEL,depth_model=DEPTH_MODEL,
+                 configured_model_input_short_edge=input_short_edge,
+                 configured_cpu_threads=settings.CPU_THREADS,
+                 detection_model=detector.model_id,segmentation_model=segmenter_model,
+                 sam_model=None if use_yolo else SAM2_MODEL,depth_model=DEPTH_MODEL,
+                 joint_detection_segmentation=use_yolo,
                  confidence=settings.CONFIDENCE,object_categories=categories,kalman_modes=modes,
                  scheduled_rate_hz=ESTIMATION_RATE_HZ,kalman_dt=tracker.dt,
                  first_frame=timings[0],all_frames=statistics(timings),
                  excluding_first_frame=statistics(timings[1:]),
-                 detection_model_load_seconds=detection_load,sam_and_depth_model_load_seconds=preparation_load,
+                 detection_model_load_seconds=detection_load,
+                 sam_and_depth_model_load_seconds=None if use_yolo else preparation_load,
+                 depth_model_load_seconds=preparation_load if use_yolo else None,
                  cold_start_policy='No hidden warmup; first processed frame is reported separately and excluded from steady statistics',
                  depth_executed_frames=sum(r['depth_executed'] for r in timings),
-                 rotation_filter_included=False,cloud_registration_verified=False,
+                 rotation_filter_included=True,cloud_registration_verified=False,
                  offline_wall_seconds=perf_counter()-clock_start,accuracy_evaluated=False,
                  video=str(output/'video'/'pipeline.mp4'))
     (output/'timing'/'timing_summary.json').write_text(json.dumps(summary,indent=2))
+    complete_run(output)
     print(f'Full pipeline output: {output}')
     for stage,result in summary['all_frames'].items():
         print(f"{stage}: mean {result['mean_ms']:.3f} ms",flush=True)
