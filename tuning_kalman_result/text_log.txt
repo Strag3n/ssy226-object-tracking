@@ -65,4 +65,33 @@ tried best values on banana, movin robot, made almost no diffference if even any
 conclusion(????): tuning Q can't separate bad measurements from good ones, tuning q might not be the right answer, or at least not the only answer. can it be that q should be tuned for position to trust model more than measurement but then add some kind of check that removes or thrust bad measurements less . maybe we should play more with the occlusion ratio scaling . howeveeeer that could cause to still have wrong measurements since if occlsion ratio is normal just wrong object detectd, it will be a wrong measurment that is still trusted 
 
 conclusion: still to complicated process to comaopre results,only this took hours to go thru comapre Pictures (and then at start only compared one data, then at end comapred with one more), to many things in foldr in Another olfder in Another folder and so on , hard to find 
+
 l
+
+----------------------------
+New week, new possibilities! :)
+Tried adding outlier rejection, if eucelidian distance is over 20 cm betweenmeasurement and prediction, rejected 24 times for banan moving robot, 0 times for apple occlusion 
+Realized this comparision might not be good for when object reocurs, because if it has drifted and reapears, measurement (that is maybe correct) will be determined as outlier since it is far away from prediction 
+maybe try in pixels instead of m 
+
+
+TEST 7
+Two tests: Outlier rejection with reset after 4 rejections in a row. apple-occlusion: 7 cm; banana-moving-robot: 20 cm.
+Result: After a full occlusion the filter keeps its (wrong) velocity, and when the object comes back (partly occluded), the correct measurements are rejected because the drifted prediction is far away. The filter then stays wrong for several steps until the reset. In banana-moving-robot all 8 rejections came in two blocks of 4 after occlusions.
+Conclusion: A fixed distance limit doesn't work after occlusions, because the prediction is uncertain after a long period without measurements.
+Hypothesis: Rejection should only be used when the filter has recently had measurements. Right after an occlusion, the measurement should be trusted.
+
+TEST 8
+Change:
+Added a state check to the outlier rejection. The Kalman tracker now receives the tracking state each step. Outlier rejection is skipped for the first measurement after a full occlusion, since if the prediction has drifted, the measurement is more reliable. In all other states, measurements further than the outlier distance from the prediction are rejected, with a reset after a set number of rejections in a row. still 4 rejections and 7 cm outlier distance for apple occlusion 
+
+Result(apple occ):
+5 rejections in total, including one block of 4 in a row that triggered a reset. The partially occluded part after a full occlusion is better now. However, the largest outlier seen in the image is still not rejected, so the filter still gets a wrong velocity and drifts during the occlusion.
+
+thought: largest outlier is large in the image but maybe not that big in 3D. that takes me back to thought about the rejection should be done in image coordinates (pixels), which also makes easier to look at picture to determine outlier distance 
+
+maybe later: try outlier rejection with separate pixel limits for u and v instead of one combined distance
+
+
+TEST 9
+Change: to have outlier check in pixels instead of cm 
