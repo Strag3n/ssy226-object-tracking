@@ -481,7 +481,10 @@ def prepare_cache(folder=None, *, recording=None, segments_folder=None, results_
 
 def filter_step(tracker, row):
     filter_rotation(tracker, row)
-    return position_filter_step(tracker, row)
+    position, mode = position_filter_step(tracker, row)
+    row['innovation_distance_m'] = getattr(tracker, 'last_innovation_distance_m', None) if mode == 'update' else None
+    row['nis'] = getattr(tracker, 'last_nis', None) if mode == 'update' else None
+    return position, mode
 
 
 def position_filter_step(tracker, row):
@@ -540,7 +543,8 @@ def replay_filter(folder, *, recording=None, results_folder=DETECTION_FOLDER, la
     writer = None
     elapsed_filter = 0.0
     wall_start=perf_counter()
-    fields=['timestamp_ns','state','mode','occlusion_ratio','measured_x','measured_y','measured_z',
+    fields=['timestamp_ns','state','mode','occlusion_ratio','innovation_distance_m','nis',
+            'measured_x','measured_y','measured_z',
             'filtered_x','filtered_y','filtered_z','vx','vy','vz','filter_ms',
             'rotation_mode','qx','qy','qz','qw','wx','wy','wz']
     try:
@@ -553,6 +557,7 @@ def replay_filter(folder, *, recording=None, results_folder=DETECTION_FOLDER, la
                 latency=perf_counter()-start
                 elapsed_filter+=latency
                 record=dict(timestamp_ns=row['timestamp_ns'],state=row['state'],mode=mode,
+                            innovation_distance_m=row['innovation_distance_m'],nis=row['nis'],
                             occlusion_ratio=row['occlusion_ratio'],filter_ms=1000*latency)
                 for prefix,point in [('measured',row['position']),('filtered',filtered)]:
                     for j,axis in enumerate('xyz'):
@@ -641,7 +646,7 @@ def select_stage_input(recording, mode, *, results_folder=DETECTION_FOLDER):
     return choose(options, 'saved input run')
 
 
-def full_pipeline_test(recording, settings, *, use_yolo=False):
+def full_pipeline_test(recording, settings, *, use_yolo=False, use_yoloe=False):
     """Timed offline position and PCA orientation tracking; no realtime claim."""
     from .observation_models import ObjectDetector, YoloSegmenter
     from video import TestVideo
@@ -658,29 +663,36 @@ def full_pipeline_test(recording, settings, *, use_yolo=False):
         raise ValueError('Point clouds and camera calibration are required')
     categories = settings.CATEGORIES_BY_SCENARIO.get(recording.name.split('/')[0],settings.OBJECT_CATEGORIES)
     load_start=perf_counter()
-    if use_yolo:
-        detector = YoloSegmenter(settings.YOLO_SEG_MODEL, settings.CONFIDENCE,
-                                 settings.DEVICE, categories, MIN_MASK_AREA_PX)
+    joint_observations = use_yolo or use_yoloe
+    mask_source = 'SAM2'
+    if joint_observations:
+        model_id = settings.YOLOE_SEG_MODEL if use_yoloe else settings.YOLO_SEG_MODEL
+        confidence = settings.YOLOE_CONFIDENCE if use_yoloe else settings.CONFIDENCE
+        mask_source = 'YOLOE' if use_yoloe else 'YOLO'
+        detector = YoloSegmenter(model_id, confidence, settings.DEVICE, categories,
+                                 MIN_MASK_AREA_PX, text_prompts=use_yoloe)
         if detector.device == 'cpu' and settings.CPU_THREADS is not None:
             import torch
             torch.set_num_threads(settings.CPU_THREADS)
         segmentation_config = dict(min_mask_area_px=MIN_MASK_AREA_PX)
+        if use_yoloe:
+            segmentation_config['segmentation_size'] = [SEGMENTATION_WIDTH, SEGMENTATION_HEIGHT]
     else:
         detector = ObjectDetector(settings.GDINO_MODEL, settings.CONFIDENCE, settings.DEVICE, categories)
         detector.configure_cpu(settings.MODEL_INPUT_SHORT_EDGE, settings.CPU_THREADS)
         segmentation_config = segmentation_settings()
-    segmenter_model = detector.model_id if use_yolo else SAM2_MODEL
-    input_short_edge = None if use_yolo else settings.MODEL_INPUT_SHORT_EDGE
+    segmenter_model = detector.model_id if joint_observations else SAM2_MODEL
+    input_short_edge = None if joint_observations else settings.MODEL_INPUT_SHORT_EDGE
     detection_load=perf_counter()-load_start
     load_start=perf_counter()
-    preparation=PositionPreparation(detector.device, use_saved_masks=use_yolo)
+    preparation=PositionPreparation(detector.device, use_saved_masks=joint_observations)
     preparation_load=perf_counter()-load_start
     tracker=KalmanTracker(1/ESTIMATION_RATE_HZ,PROCESS_NOISE_POSITION,PROCESS_NOISE_VELOCITY,MEASUREMENT_NOISE_POSITION)
     output = new_run(
         settings.OUTPUT_FOLDER, 'full-pipeline', recording.name, label=settings.EXPERIMENT_LABEL,
         models={'detector': detector.model_id, 'segmenter': segmenter_model, 'depth': DEPTH_MODEL},
         settings=dict(device=detector.device, detection_confidence=detector.confidence,
-                      detection_input_short_edge=input_short_edge, joint_detection_segmentation=use_yolo,
+                      detection_input_short_edge=input_short_edge, joint_detection_segmentation=joint_observations,
                       cpu_threads=settings.CPU_THREADS, object_categories=categories,
                       rate_hz=ESTIMATION_RATE_HZ, max_messages=settings.MAX_MESSAGES, max_steps=MAX_STEPS,
                       **segmentation_config, **position_settings(), **filter_settings()),
@@ -720,7 +732,7 @@ def full_pipeline_test(recording, settings, *, use_yolo=False):
                 load_ms=(perf_counter()-frame_start)*1000
                 detector.synchronize()
                 start=perf_counter()
-                if use_yolo:
+                if joint_observations:
                     detected, saved_mask = detector(image)
                 else:
                     detected, saved_mask = detector(image), None
@@ -728,8 +740,8 @@ def full_pipeline_test(recording, settings, *, use_yolo=False):
                 detection_ms=(perf_counter()-start)*1000
                 measurement,mask=preparation.measure(image.data,detected.detections,xyz,K,tick,
                                                      saved_mask=saved_mask)
-                if use_yolo:
-                    measurement['mask_source'] = 'YOLO'
+                if joint_observations:
+                    measurement['mask_source'] = mask_source
                 stage=dict(preparation.last_timings)
                 start=perf_counter()
                 filtered,mode=filter_step(tracker,measurement)
@@ -767,7 +779,7 @@ def full_pipeline_test(recording, settings, *, use_yolo=False):
                 csvwriter.writerow(item)
                 handle.flush()
                 timings.append(item)
-                observation_time = (f'YOLO boxes + masks {detection_ms/1000:.2f}s' if use_yolo else
+                observation_time = (f'{mask_source} boxes + masks {detection_ms/1000:.2f}s' if joint_observations else
                                     f"DINO {detection_ms/1000:.2f}s | SAM {stage['segmentation_ms']/1000:.2f}s")
                 print(f"{number}/{len(samples)} | {observation_time} | depth {stage['depth_ms']/1000:.2f}s | Kalman {kalman_ms:.3f}ms ({mode})",flush=True)
     finally:
@@ -784,15 +796,15 @@ def full_pipeline_test(recording, settings, *, use_yolo=False):
                  configured_model_input_short_edge=input_short_edge,
                  configured_cpu_threads=settings.CPU_THREADS,
                  detection_model=detector.model_id,segmentation_model=segmenter_model,
-                 sam_model=None if use_yolo else SAM2_MODEL,depth_model=DEPTH_MODEL,
-                 joint_detection_segmentation=use_yolo,
-                 confidence=settings.CONFIDENCE,object_categories=categories,kalman_modes=modes,
+                 sam_model=None if joint_observations else SAM2_MODEL,depth_model=DEPTH_MODEL,
+                 joint_detection_segmentation=joint_observations,
+                 confidence=detector.confidence,object_categories=categories,kalman_modes=modes,
                  scheduled_rate_hz=ESTIMATION_RATE_HZ,kalman_dt=tracker.dt,
                  first_frame=timings[0],all_frames=statistics(timings),
                  excluding_first_frame=statistics(timings[1:]),
                  detection_model_load_seconds=detection_load,
-                 sam_and_depth_model_load_seconds=None if use_yolo else preparation_load,
-                 depth_model_load_seconds=preparation_load if use_yolo else None,
+                 sam_and_depth_model_load_seconds=None if joint_observations else preparation_load,
+                 depth_model_load_seconds=preparation_load if joint_observations else None,
                  cold_start_policy='No hidden warmup; first processed frame is reported separately and excluded from steady statistics',
                  depth_executed_frames=sum(r['depth_executed'] for r in timings),
                  rotation_filter_included=True,cloud_registration_verified=False,

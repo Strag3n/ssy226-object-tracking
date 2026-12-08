@@ -196,20 +196,29 @@ class YoloSegmenter(ObjectDetector):
 
     segmentation_bbox_format = 'xyxy_original_image_pixels'
 
-    def __init__(self, model_id, confidence, device, categories, min_mask_area):
+    def __init__(self, model_id, confidence, device, categories, min_mask_area, *,
+                 text_prompts=False):
         try:
-            from ultralytics import YOLO
+            from ultralytics import YOLO, YOLOE
         except ImportError as error:
-            raise ImportError('Install YOLO26 with: python -m pip install "ultralytics>=8.4.0"') from error
+            raise ImportError('Install Ultralytics with: python -m pip install "ultralytics>=8.4.0"') from error
 
         self.model_id = model_id
         self.confidence = confidence
         self.device = device if device is not None else _pick_device()
         self.categories = list(categories)
         self.min_mask_area = max(1, min_mask_area)
-        self.model = YOLO(model_id)
+        self.text_prompts = text_prompts
+        self.model = (YOLOE if text_prompts else YOLO)(model_id)
         if self.model.task != 'segment':
-            raise ValueError(f'Use instance segmentation weights for YOLO: {model_id}')
+            raise ValueError(f'Use instance segmentation weights: {model_id}')
+
+        if text_prompts:
+            if not self.categories or any(not category.strip() for category in self.categories):
+                raise ValueError('Set nonempty category prompts for YOLOE')
+            self.model.set_classes(self.categories, self.model.get_text_pe(self.categories))
+            self.target_names = dict(enumerate(self.categories))
+            return
 
         class_ids = {name.casefold(): index for index, name in self.model.names.items()}
         self.target_names = {}
@@ -226,8 +235,13 @@ class YoloSegmenter(ObjectDetector):
     def __call__(self, measurement: Measurement):
         rgb = measurement.data
         height, width = rgb.shape[:2]
+        image = Image.fromarray(rgb)
+        if self.text_prompts:
+            image = image.resize((SEGMENTATION_WIDTH, SEGMENTATION_HEIGHT), Image.Resampling.BILINEAR)
+        input_width, input_height = image.size
+        scale = np.array([width / input_width, height / input_height] * 2)
         result = self.model.predict(
-            Image.fromarray(rgb), device=self.device, conf=self.confidence,
+            image, device=self.device, conf=self.confidence,
             classes=list(self.target_names), retina_masks=True, verbose=False,
         )[0]
         detections = []
@@ -237,17 +251,21 @@ class YoloSegmenter(ObjectDetector):
             scores = result.boxes.conf.cpu().numpy()
             classes = result.boxes.cls.int().cpu().tolist()
             for box, score, class_id in zip(boxes, scores, classes):
+                original_box = (box * scale).tolist()
                 detections.append(dict(
                     class_name=self.target_names[class_id], confidence=float(score),
-                    bbox_xyxy=box.tolist(), bbox_xyxy_segmentation=box.tolist(),
+                    bbox_xyxy=original_box, bbox_xyxy_segmentation=original_box,
                     segmentation_image_size=[width, height]))
 
             if result.masks is not None:
                 masks = result.masks.data
-                if tuple(masks.shape[1:]) != (height, width):
-                    raise ValueError('YOLO masks must align with the original RGB image')
+                if tuple(masks.shape[1:]) != (input_height, input_width):
+                    raise ValueError('YOLO masks must align with the inference image')
                 for index in np.argsort(-scores):
                     mask = (masks[int(index)] > 0).cpu().numpy().astype(np.uint8)
+                    if mask.shape != (height, width):
+                        import cv2
+                        mask = cv2.resize(mask, (width, height), interpolation=cv2.INTER_NEAREST)
                     ys, xs = np.nonzero(mask)
                     if xs.size >= self.min_mask_area:
                         bbox = np.array([xs.min(), ys.min(), xs.max(), ys.max()], dtype=np.float32)

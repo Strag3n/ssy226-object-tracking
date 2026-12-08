@@ -124,6 +124,30 @@ The pretrained weights support apple, banana and cup. The mug scenarios use the 
 
 For comparison, run options **2** and **7** on the same recording with the same frame limit. In option 7, `detection_ms` includes the joint inference and mask extraction. `segmentation_ms` records the time to hand the resulting mask to 3D preparation.
 
+## Run the full pipeline with text-prompted YOLOE
+
+Use the Ultralytics installation above. If the Python environment lacks the CLIP text
+tokenizer, install it with `python -m pip install "git+https://github.com/ultralytics/CLIP.git"`.
+Select **8. Full pipeline with text-prompted YOLOE** in `start.py`. The first run downloads
+the model weights and text encoder.
+`YOLOE_SEG_MODEL` defaults to `yoloe-11s-seg.pt`, and `YOLOE_CONFIDENCE` defaults to
+0.10. YOLOE uses the recording's English target names as text prompts. It predicts one
+set of boxes and masks per frame, which are mapped back to the original RGB dimensions
+for 3D preparation and Kalman filtering. The timing CSV includes joint inference in
+`detection_ms`. Use options **2**, **7** and **8** to compare the three pipelines.
+
+## Compare saved runs
+
+Select **6. Compare saved runs**, choose a stage, then choose the reference and comparison
+runs. Each stage with a completed pair can save a PNG under `results/comparisons/`.
+Under **Kalman**, you can choose a replay or the Kalman results saved by a full pipeline run.
+The plot shows projected positions and error to the manual reference where available.
+Background shading follows the reference run. Yellow marks partial occlusion and purple
+marks full occlusion.
+In the interactive Kalman window, click a frame or use **Previous** and **Next** to
+inspect its RGB message ID and filter mode for both runs. Innovation distance in metres and NIS
+are shown when the run saved those diagnostics.
+
 ## Visualize completed timing tests
 
 Run `python python-pipeline/video.py`, choose a timed test (Enter selects latest). No models run. It saves timing_plots.png (stage means, per-step time allocation, Kalman call latency and processing-versus-source time) and position_plots.png when 3D estimates are available. The position plot is a measured-versus-filtered comparison in the camera frame, not accuracy against ground truth. Install matplotlib from requirements.txt if needed. All-step plots include cold start; timing_summary.json separately reports statistics excluding the first frame.

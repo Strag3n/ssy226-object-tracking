@@ -48,12 +48,6 @@ class KalmanTracker:
 
         y = measurement - self.H @ self.x          # innovation
         S = self.H @ self.P @ self.H.T + R         # innovation covariance
-
-        # Compute the normalized innovation squared (NIS)
-        nis = float(y @ np.linalg.solve(S, y))
-        if nis > 0.0015:
-            return self.get_position()
-
         K = self.P @ self.H.T @ np.linalg.inv(S)   # Kalman gain
 
         self.x = self.x + K @ y

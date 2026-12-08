@@ -42,7 +42,7 @@ OCC_CIRCLE_RADIUS = 30
 
 # Occlusion thresholds
 PARTIAL_OCCLUSION_THRESHOLD = 0.20  # arm covers >20% of bbox -> PARTIALLY_OCCLUDED
-FULL_OCCLUSION_THRESHOLD    = 0.9  # arm covers >75% of bbox -> FULLY_OCCLUDED
+FULL_OCCLUSION_THRESHOLD    = 0.75  # arm covers >75% of bbox -> FULLY_OCCLUDED
 MAX_OCCLUDED_AGE_S          = 5.0   # seconds before resetting a fully-occluded track
 
 # Gripper detection
