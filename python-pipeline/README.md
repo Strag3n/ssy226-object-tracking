@@ -136,6 +136,13 @@ set of boxes and masks per frame, which are mapped back to the original RGB dime
 for 3D preparation and Kalman filtering. The timing CSV includes joint inference in
 `detection_ms`. Use options **2**, **7** and **8** to compare the three pipelines.
 
+## Run YOLOE detection with SAM2 segmentation
+
+Select **9. Full pipeline with YOLOE detection + SAM2 segmentation**. Options **8** and
+**9** use the same YOLOE weights, confidence threshold and text prompts. Option **9**
+passes the YOLOE boxes to SAM2 and uses the SAM2 masks for occlusion and 3D preparation.
+Install both the YOLOE and SAM2 dependencies described above.
+
 ## Compare saved runs
 
 Select **6. Compare saved runs**, choose a stage, then choose the reference and comparison

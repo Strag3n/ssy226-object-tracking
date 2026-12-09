@@ -25,13 +25,13 @@ from video import TestVideo, source_timing, performance_summary
 # ==================== EDIT YOUR SETTINGS HERE ====================
 PROJECT_FOLDER = Path(__file__).resolve().parent.parent
 DATA_FOLDER = PROJECT_FOLDER / 'extracted-data'
-RECORDING = None  # None = choose ONE test from a menu; or set 'apple-clutter'.
+RECORDING = None  # None = choose ONE test from a menu; or set 'apple-clutter'.3
 MAX_MESSAGES = None  # None = all RGB frames; or e.g. 10 for a quick trial.
 RGB_TOPIC = '/head_front_camera/rgb/image_raw'
 GDINO_MODEL = 'IDEA-Research/grounding-dino-tiny'
 YOLO_SEG_MODEL = 'yolo26n-seg.pt'
-YOLOE_SEG_MODEL = 'yoloe-11s-seg.pt'
-YOLOE_CONFIDENCE = 0.10
+YOLOE_SEG_MODEL = 'yoloe-26l-seg.pt' #'yoloe-11s-seg.pt' # 'yoloe-26l-seg.pt'
+YOLOE_CONFIDENCE = 0.2
 CONFIDENCE = 0.41  # Original ObjectSegmenter constructor default.
 DEVICE = None  # Original automatic selection: CUDA, MPS, CPU.
 # BASELINE: preserve the original model processor resolution.
@@ -43,7 +43,7 @@ OBJECT_CATEGORIES = ['apple']  # Fallback for scenarios not listed below.
 CATEGORIES_BY_SCENARIO = {
     'apple-clutter': ['apple'],
     'apple-moving-robot': ['apple'],
-    'apple-occlusion': ['apple'],
+    'apple-occlusion': ['red apple'],
     'banana-moving-robot': ['banana'],
     'banana-rotation': ['banana'],
     'big-box-moving-arm': ['box'],
@@ -259,12 +259,13 @@ def main():
     print('6. Compare saved runs')
     print('7. Full pipeline with YOLO instance segmentation')
     print('8. Full pipeline with text-prompted YOLOE')
-    print('Options 1-5, 7 and 8 save timing results.')
+    print('9. Full pipeline with YOLOE detection + SAM2 segmentation')
+    print('Options 1-5 and 7-9 save timing results.')
     while True:
-        test_mode = input('Test type (1-8, q to quit): ').strip().lower()
+        test_mode = input('Test type (1-9, q to quit): ').strip().lower()
         if test_mode == 'q':
             return
-        if test_mode in ('1', '2', '3', '4', '5', '6', '7', '8'):
+        if test_mode in ('1', '2', '3', '4', '5', '6', '7', '8', '9'):
             break
     if test_mode == '6':
         from object_pose_estimator.run_comparison import compare_saved_runs
@@ -272,9 +273,10 @@ def main():
         return
     if test_mode != '1':
         from object_pose_estimator import offline_runner
-        if test_mode in ('2', '7', '8'):
+        if test_mode in ('2', '7', '8', '9'):
             offline_runner.full_pipeline_test(recording, sys.modules[__name__],
-                                              use_yolo=test_mode == '7', use_yoloe=test_mode == '8')
+                                              use_yolo=test_mode == '7', use_yoloe=test_mode in ('8', '9'),
+                                              yoloe_sam2=test_mode == '9')
             return
         source = offline_runner.select_stage_input(recording, test_mode, results_folder=OUTPUT_FOLDER)
         if source is None:

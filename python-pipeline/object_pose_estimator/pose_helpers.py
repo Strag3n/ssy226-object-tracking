@@ -71,11 +71,27 @@ def _correct_centroid_partial_occ(x1, y1, x2, y2, clean_box, ref_W, ref_H,
 
 def _select_z(z_pc, z_da, scale_state):
     '''Performs Depth Anything EMA scaling and returns the best depth estimate.'''
-    if z_pc is not None and z_da is not None and z_da > 0:
+    
+    if (
+        z_pc is not None and np.isfinite(z_pc) and z_pc > 0
+        and z_da is not None and np.isfinite(z_da) and z_da > 0
+    ):
         r = float(np.clip(z_pc / z_da, *C.DA_SCALE_CLIP))
-        scale_state["ratio"] = (C.DA_SCALE_EMA_ALPHA * r +
-                                (1.0 - C.DA_SCALE_EMA_ALPHA) * scale_state["ratio"])
-        scale_state["calibrated"] = True
+
+        if scale_state["calibrated"]:
+            alpha = C.DA_SCALE_EMA_ALPHA
+            scale_state["ratio"] = (
+                alpha * r + (1.0 - alpha) * scale_state["ratio"]
+            )
+        else:
+            scale_state["ratio"] = r
+            scale_state["calibrated"] = True
+    
+    # if z_pc is not None and z_da is not None and z_da > 0:
+    #    r = float(np.clip(z_pc / z_da, *C.DA_SCALE_CLIP))
+    #    scale_state["ratio"] = (C.DA_SCALE_EMA_ALPHA * r +
+    #                            (1.0 - C.DA_SCALE_EMA_ALPHA) * scale_state["ratio"])
+    #    scale_state["calibrated"] = True
 
     if z_da is not None:
         if scale_state["calibrated"]:

@@ -84,7 +84,7 @@ def add_candidate(candidates, folder, path, recording_name, stage):
     if detector:
         label += f" | detector {detector}"
     if info.get("sam_model"):
-        label += f" | SAM {info['sam_model']}"
+        label += f" | segmenter {info['sam_model']}"
     if info.get("depth_model"):
         label += f" | depth {info['depth_model']}"
     candidates.append((label, folder, stage))
@@ -227,7 +227,7 @@ def show_configuration(label, meta, folder):
     if detector:
         settings.append(f"detector {detector}")
     if meta.get("sam_model"):
-        settings.append(f"SAM {meta['sam_model']}")
+        settings.append(f"segmenter {meta['sam_model']}")
     if meta.get("depth_model"):
         settings.append(f"depth {meta['depth_model']}")
     if meta.get("device"):
@@ -654,7 +654,7 @@ def save_segmentation_plot(folder, old_folder, new_folder, old_meta, new_meta, o
     for role, meta, rows in (("Reference", old_meta, old), ("Comparison", new_meta, new)):
         values = [float(rows[key]["segmentation_ms"]) if rows[key].get("segmentation_ms") not in
                   (None, "") else np.nan for key in keys]
-        model = (meta.get("sam_model") or "unknown SAM").rsplit("/", 1)[-1]
+        model = (meta.get("sam_model") or "unknown segmenter").rsplit("/", 1)[-1]
         timing.plot(frames, values, label=f"{role} · {model}", marker=".", linewidth=1)
     timing.set_ylabel("Segmentation time (ms)")
     timing.legend()

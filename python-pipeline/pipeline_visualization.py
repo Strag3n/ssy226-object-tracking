@@ -91,7 +91,7 @@ def pipeline_overlay(image, mask, measurement, stage=None):
     draw.text((8,y+22),f'State: {state} | Kalman: {mode}',font=font(13),fill='white')
     if stage:
         stages = ([('detection_ms', f'{mask_source} boxes + masks')] if mask_source in ('YOLO', 'YOLOE') else
-                  [('detection_ms', 'DINO'), ('segmentation_ms', 'SAM')])
+                  [('detection_ms', measurement.get('detection_source', 'DINO')), ('segmentation_ms', 'SAM2')])
         stages += [('depth_ms', 'Depth'), ('kalman_ms', 'KF')]
         text = ' | '.join(f'{label} {float(stage.get(key,0))/1000:.3f}s' for key,label in stages)
     else:

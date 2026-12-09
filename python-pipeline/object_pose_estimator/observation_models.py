@@ -197,7 +197,7 @@ class YoloSegmenter(ObjectDetector):
     segmentation_bbox_format = 'xyxy_original_image_pixels'
 
     def __init__(self, model_id, confidence, device, categories, min_mask_area, *,
-                 text_prompts=False):
+                 text_prompts=False, use_sam2=False):
         try:
             from ultralytics import YOLO, YOLOE
         except ImportError as error:
@@ -209,6 +209,9 @@ class YoloSegmenter(ObjectDetector):
         self.categories = list(categories)
         self.min_mask_area = max(1, min_mask_area)
         self.text_prompts = text_prompts
+        self.use_sam2 = use_sam2
+        if use_sam2:
+            self.segmentation_bbox_format = 'xyxy_resized_image_pixels'
         self.model = (YOLOE if text_prompts else YOLO)(model_id)
         if self.model.task != 'segment':
             raise ValueError(f'Use instance segmentation weights: {model_id}')
@@ -236,7 +239,7 @@ class YoloSegmenter(ObjectDetector):
         rgb = measurement.data
         height, width = rgb.shape[:2]
         image = Image.fromarray(rgb)
-        if self.text_prompts:
+        if self.text_prompts or self.use_sam2:
             image = image.resize((SEGMENTATION_WIDTH, SEGMENTATION_HEIGHT), Image.Resampling.BILINEAR)
         input_width, input_height = image.size
         scale = np.array([width / input_width, height / input_height] * 2)
@@ -245,7 +248,7 @@ class YoloSegmenter(ObjectDetector):
             classes=list(self.target_names), retina_masks=True, verbose=False,
         )[0]
         detections = []
-        saved_mask = (None, None, None)
+        saved_mask = None if self.use_sam2 else (None, None, None)
         if result.boxes is not None and len(result.boxes):
             boxes = result.boxes.xyxy.cpu().numpy()
             scores = result.boxes.conf.cpu().numpy()
@@ -254,10 +257,11 @@ class YoloSegmenter(ObjectDetector):
                 original_box = (box * scale).tolist()
                 detections.append(dict(
                     class_name=self.target_names[class_id], confidence=float(score),
-                    bbox_xyxy=original_box, bbox_xyxy_segmentation=original_box,
-                    segmentation_image_size=[width, height]))
+                    bbox_xyxy=original_box,
+                    bbox_xyxy_segmentation=box.tolist() if self.use_sam2 else original_box,
+                    segmentation_image_size=[input_width, input_height] if self.use_sam2 else [width, height]))
 
-            if result.masks is not None:
+            if not self.use_sam2 and result.masks is not None:
                 masks = result.masks.data
                 if tuple(masks.shape[1:]) != (input_height, input_width):
                     raise ValueError('YOLO masks must align with the inference image')

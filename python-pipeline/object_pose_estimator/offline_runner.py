@@ -646,7 +646,7 @@ def select_stage_input(recording, mode, *, results_folder=DETECTION_FOLDER):
     return choose(options, 'saved input run')
 
 
-def full_pipeline_test(recording, settings, *, use_yolo=False, use_yoloe=False):
+def full_pipeline_test(recording, settings, *, use_yolo=False, use_yoloe=False, yoloe_sam2=False):
     """Timed offline position and PCA orientation tracking; no realtime claim."""
     from .observation_models import ObjectDetector, YoloSegmenter
     from video import TestVideo
@@ -663,26 +663,28 @@ def full_pipeline_test(recording, settings, *, use_yolo=False, use_yoloe=False):
         raise ValueError('Point clouds and camera calibration are required')
     categories = settings.CATEGORIES_BY_SCENARIO.get(recording.name.split('/')[0],settings.OBJECT_CATEGORIES)
     load_start=perf_counter()
-    joint_observations = use_yolo or use_yoloe
-    mask_source = 'SAM2'
-    if joint_observations:
+    use_yolo_backend = use_yolo or use_yoloe
+    joint_observations = use_yolo_backend and not yoloe_sam2
+    detector_name = 'YOLOE' if use_yoloe else 'YOLO' if use_yolo else 'DINO'
+    mask_source = detector_name if joint_observations else 'SAM2'
+    if use_yolo_backend:
         model_id = settings.YOLOE_SEG_MODEL if use_yoloe else settings.YOLO_SEG_MODEL
         confidence = settings.YOLOE_CONFIDENCE if use_yoloe else settings.CONFIDENCE
-        mask_source = 'YOLOE' if use_yoloe else 'YOLO'
         detector = YoloSegmenter(model_id, confidence, settings.DEVICE, categories,
-                                 MIN_MASK_AREA_PX, text_prompts=use_yoloe)
+                                 MIN_MASK_AREA_PX, text_prompts=use_yoloe, use_sam2=yoloe_sam2)
         if detector.device == 'cpu' and settings.CPU_THREADS is not None:
             import torch
             torch.set_num_threads(settings.CPU_THREADS)
-        segmentation_config = dict(min_mask_area_px=MIN_MASK_AREA_PX)
-        if use_yoloe:
+        segmentation_config = (segmentation_settings() if yoloe_sam2
+                               else dict(min_mask_area_px=MIN_MASK_AREA_PX))
+        if use_yoloe and joint_observations:
             segmentation_config['segmentation_size'] = [SEGMENTATION_WIDTH, SEGMENTATION_HEIGHT]
     else:
         detector = ObjectDetector(settings.GDINO_MODEL, settings.CONFIDENCE, settings.DEVICE, categories)
         detector.configure_cpu(settings.MODEL_INPUT_SHORT_EDGE, settings.CPU_THREADS)
         segmentation_config = segmentation_settings()
     segmenter_model = detector.model_id if joint_observations else SAM2_MODEL
-    input_short_edge = None if joint_observations else settings.MODEL_INPUT_SHORT_EDGE
+    input_short_edge = None if use_yolo_backend else settings.MODEL_INPUT_SHORT_EDGE
     detection_load=perf_counter()-load_start
     load_start=perf_counter()
     preparation=PositionPreparation(detector.device, use_saved_masks=joint_observations)
@@ -732,7 +734,7 @@ def full_pipeline_test(recording, settings, *, use_yolo=False, use_yoloe=False):
                 load_ms=(perf_counter()-frame_start)*1000
                 detector.synchronize()
                 start=perf_counter()
-                if joint_observations:
+                if use_yolo_backend:
                     detected, saved_mask = detector(image)
                 else:
                     detected, saved_mask = detector(image), None
@@ -740,8 +742,9 @@ def full_pipeline_test(recording, settings, *, use_yolo=False, use_yoloe=False):
                 detection_ms=(perf_counter()-start)*1000
                 measurement,mask=preparation.measure(image.data,detected.detections,xyz,K,tick,
                                                      saved_mask=saved_mask)
-                if joint_observations:
+                if use_yolo_backend:
                     measurement['mask_source'] = mask_source
+                    measurement['detection_source'] = detector_name
                 stage=dict(preparation.last_timings)
                 start=perf_counter()
                 filtered,mode=filter_step(tracker,measurement)
@@ -780,7 +783,7 @@ def full_pipeline_test(recording, settings, *, use_yolo=False, use_yoloe=False):
                 handle.flush()
                 timings.append(item)
                 observation_time = (f'{mask_source} boxes + masks {detection_ms/1000:.2f}s' if joint_observations else
-                                    f"DINO {detection_ms/1000:.2f}s | SAM {stage['segmentation_ms']/1000:.2f}s")
+                                    f"{detector_name} {detection_ms/1000:.2f}s | SAM2 {stage['segmentation_ms']/1000:.2f}s")
                 print(f"{number}/{len(samples)} | {observation_time} | depth {stage['depth_ms']/1000:.2f}s | Kalman {kalman_ms:.3f}ms ({mode})",flush=True)
     finally:
         if video is not None:

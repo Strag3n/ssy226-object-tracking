@@ -26,7 +26,11 @@ class KalmanTracker:
         self.H[2, 2] = 1.0
 
         self.Q = np.diag([process_noise_pos] * 3 + [process_noise_vel] * 3)
-        self.R_base = np.eye(3) * measurement_noise
+        self.R_base = np.diag([
+            measurement_noise,        # X
+            100 * measurement_noise,  # Y
+            measurement_noise,        # Z
+        ])
 
     def initialize(self, position: np.ndarray) -> None:
         """Seed the filter with a known position; velocity starts at zero."""
@@ -44,7 +48,9 @@ class KalmanTracker:
     def update(self, measurement: np.ndarray,
                occlusion_ratio: float = 0.0,
                occlusion_r_scale: float = 5.0) -> np.ndarray:
+        R = self.R_base.copy()
         R = self.R_base * (1.0 + occlusion_r_scale * occlusion_ratio)
+        #R[1, 1] *= 1.0 + occlusion_r_scale * occlusion_ratio  # Y only
 
         y = measurement - self.H @ self.x          # innovation
         S = self.H @ self.P @ self.H.T + R         # innovation covariance
