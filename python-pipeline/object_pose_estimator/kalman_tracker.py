@@ -1,6 +1,6 @@
 import numpy as np
 
-from .constants import OUTLIER_DISTANCE_PX, MAX_REJECTIONS_IN_ROW, CAMERA_FX, CAMERA_FY, CAMERA_CX, CAMERA_CY
+from .constants import OCCLUSION_R_SCALE_POS, OUTLIER_DISTANCE_PX_U, OUTLIER_DISTANCE_PX_V, MAX_REJECTIONS_IN_ROW, CAMERA_FX, CAMERA_FY, CAMERA_CX, CAMERA_CY
 class KalmanTracker:
     def __init__(self,
                  dt: float = 0.2,
@@ -11,6 +11,8 @@ class KalmanTracker:
         self.dt = dt
         self.initialized = False
         self.nr_rejected_in_row=0
+        self.nr_u_rejected_in_row=0
+        self.nr_v_rejected_in_row=0
         self.nr_total_rejections=0
         self.state = None 
         self.previous_state = None 
@@ -54,10 +56,14 @@ class KalmanTracker:
     def update(self, measurement: np.ndarray,
                occlusion_ratio: float = 0.0,
                occlusion_r_scale: float = 5.0) -> np.ndarray:
-        R = self.R_base * (1.0 + occlusion_r_scale * occlusion_ratio)
+        #R = self.R_base * (1.0 + occlusion_r_scale * occlusion_ratio)
+        r = self.R_base[0, 0]      # base measurement noise (0.005)
+        R = np.diag([r * (1 + OCCLUSION_R_SCALE_POS[0] * occlusion_ratio),   
+                     r * (1 + OCCLUSION_R_SCALE_POS[1] * occlusion_ratio),   
+                     r * (1 + OCCLUSION_R_SCALE_POS[2] * occlusion_ratio)])  
         y = measurement - self.H @ self.x          # innovation
 
-        came_from_full_occ = (self.previous_state == "FULLY_OCCLUDED" and self.state != "FULLY_OCLUDED") #checks if tranistioned from fully occluded to not fully occluded 
+        came_from_full_occ = (self.previous_state == "FULLY_OCCLUDED" and self.state != "FULLY_OCCLUDED") #checks if tranistioned from fully occluded to not fully occluded 
         
         
         # get position in pixels u,v 
@@ -70,19 +76,46 @@ class KalmanTracker:
         predicted_u = CAMERA_FX * self.x[0]/self.x[2] + CAMERA_CX
         predicted_v = CAMERA_FY * self.x[1]/self.x[2] + CAMERA_CY
 
-        px_distance = np.hypot(measured_u-predicted_u, measured_v-predicted_v)
-        print(f"pixel distance: {px_distance}")
+        # px_distance = np.hypot(measured_u-predicted_u, measured_v-predicted_v) # old version
+        px_u_dist = abs(measured_u - predicted_u)
+        px_v_dist = abs(measured_v - predicted_v)
 
-        if np.linalg.norm(y) > OUTLIER_DISTANCE_PX and not came_from_full_occ: #removes outliers, but not if it comes from fully occluded
-            self.nr_rejected_in_row +=1
-            self.nr_total_rejections += 1
-            if self.nr_rejected_in_row >=MAX_REJECTIONS_IN_ROW:
-                self.initialize(measurement) # sets position to measurement, and resets velocity to zero
-                print(f"{MAX_REJECTIONS_IN_ROW} rejected outliers in a row, where update step is skipped\nTotal rejections:"
-                      f"{self.nr_total_rejections}")
-                self.nr_rejected_in_row=0
-                return self.x[:3].copy() # returns measured position 
-            return self.x[:3].copy() # only returns prediction, skip update, don't want to use outliers 
+        uv_both_outlier = px_u_dist > OUTLIER_DISTANCE_PX_U and px_v_dist > OUTLIER_DISTANCE_PX_V
+        v_outlier_good_u = px_v_dist > OUTLIER_DISTANCE_PX_V and not px_u_dist > OUTLIER_DISTANCE_PX_U
+        u_outlier_good_v = px_u_dist > OUTLIER_DISTANCE_PX_U and not px_v_dist > OUTLIER_DISTANCE_PX_V
+        #uv_both_good = not px_u_dist > OUTLIER_DISTANCE_PX and not px_v_dist > OUTLIER_DISTANCE_PX
+        # print(f"pixel distance: {px_distance}")
+        
+        if not came_from_full_occ: #removes outliers, but not if it comes from fully occluded
+            if uv_both_outlier:
+            #if px_distance > OUTLIER_DISTANCE_PX and not came_from_full_occ: #removes outliers, but not if it comes from fully occluded #old version 
+                self.nr_rejected_in_row +=1
+                self.nr_total_rejections += 1
+                if self.nr_rejected_in_row >=MAX_REJECTIONS_IN_ROW:
+                    self.initialize(measurement) # sets position to measurement, and resets velocity to zero
+                    print(f"{MAX_REJECTIONS_IN_ROW} detected outliers in a row, where update step is skipped\nTotal rejections:"
+                        f"{self.nr_total_rejections}")
+                    self.nr_rejected_in_row=0
+                    return self.x[:3].copy() # returns measured position 
+                return self.x[:3].copy() # only returns prediction, skip update, don't want to use outliers 
+
+            elif v_outlier_good_u:
+                self.nr_v_rejected_in_row += 1
+                if self.nr_v_rejected_in_row <MAX_REJECTIONS_IN_ROW: # if to many rejections in row, use measurement as normal, otherwise have large R so skip using that measurement 
+                #print("rejected only v measuremt")
+                    R[1,1] = 1e5 # reallt high R in order to not trust the v measurement, still use u
+            elif u_outlier_good_v:
+                self.nr_u_rejected_in_row += 1
+                #print("rejected only u measurement")
+                if self.nr_u_rejected_in_row <MAX_REJECTIONS_IN_ROW:
+                    R[0,0] = 1e5 # reallt high R in order to not trust the u measurement, still use v 
+        
+        if not u_outlier_good_v:
+            self.u_rejected_in_row = 0
+
+        if not v_outlier_good_u:
+            self.v_rejected_in_row = 0
+        
         self.nr_rejected_in_row=0 
 
         S = self.H @ self.P @ self.H.T + R         # innovation covariance

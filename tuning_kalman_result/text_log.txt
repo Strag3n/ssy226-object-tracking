@@ -95,3 +95,38 @@ maybe later: try outlier rejection with separate pixel limits for u and v instea
 
 TEST 9
 Change: to have outlier check in pixels instead of cm 
+
+20 px as outlier boundary 
+
+Result: v is better: the wrong measurement before the first occlusion is rejected, so the filter no longer gets a false velocity and doesn't drift in v during the occlusion. The estimate is still noisy overall. u became clearly worse: the filter gets a lower velocity than the object really has, so it lags during the occlusion.
+Interpretation: the rejected measurements were wrong in v (the arm), but their u value was probably fine. Since the whole measurement is rejected
+
+next step: reject per direction instead of the whole measurement. If only v is an outlier, still use u?
+
+
+TEST 10
+
+Change: added outlier rejection per direction. If only u or only v is an outlier (more than 20 px from the prediction), only that direction is ignored (very large R for that axis), while the other direction is still used. If both are outliers, the whole update is skipped, as latest test (test 9).
+Result (apple-occlusion): in the v it is better. The drift is possibly a bit smaller, and above all the estimate ends up at the right height and is much less affected by the outlier than before. u is about unchanged: it still lags (the velocity is too low). The measured 2D error is about the same. The estimate is still noisy overall, especially in v, and follows the measurements too much . also seems like it is especially in patly occldued parts where it trust measurements to Little 
+
+hypothesis: try decreasing the scaling factor for partly occluded
+
+HOWEVER result (banana moving robot) it is really really bad , maybe not that big of change in v, either for better or worse, but in u it misses important measuremetns because it rejects and then it first gets 0 vel when it should have, the it jumps so the right velocity after full occlusion is over and then it tiscks to that over the coming partly ocluded region which should have zer o vel, then it get zero vel when going in to fully ocl
+
+thought result was strange, it rejected to many u in row, investigated code, saw missed doing nr of rejectiosn check in the different cases
+
+TEST 11 
+change:¨fixed code, added max nr of reejctions in a row in all cases 
+
+If one direction is rejected too many times in a row, it is accepted again (normal update). A reset (initialize) is still only done when both u and v are rejected too many times in a row.
+
+result:apple occlusion feels quite the same, banan robot moving stil sucks, almsot liek baseline but chnsge direction of one velcoity. comapred to test 10 results it is slighly better less lag in u but still to much lag. and in v still to noisy and in second fully occlusion gets wrong vleocit thrugout whole fully ocluded aread, then goes back wuite Quick when partly occluded 
+
+isnt that almost like in apple occlsuion,need to listen more to meas in u and less in y? and it is mostly in parlty occluded. but in y overall need to trust measuremetn less 
+
+
+The lag in u i think is mostly in partly occluded regions and Think is caused by to big OCCLUSION_R_SCALE (2000) making the filter ignore the measurements there. A smaller scale lets the filter follow real sideways motion, while the outlier rejection still protects against wrong measurements.
+
+TEST 12 
+decrease scaling factor from 2000 to 200 
+
