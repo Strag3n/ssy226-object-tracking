@@ -427,6 +427,7 @@ def prepare_cache(folder=None, *, recording=None, segments_folder=None):
 
 def filter_step(tracker, row):
     """Original positional initialize/predict/update/reset decisions."""
+    tracker.set_state(row['state'])
     if row['reset']:
         tracker.reset()
         return None, 'reset'

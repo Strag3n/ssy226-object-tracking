@@ -262,6 +262,7 @@ class PoseEstimatorNode(Node):
         state = self.state_machine.update(occlusion_ratio,
                                           detection_succeeded,
                                           gripper_closed)
+        self.kalman.set_state(state.name)
 
         # Step 4: pose update based on state
         if state == TrackingState.GRASPED:

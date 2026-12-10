@@ -1,0 +1,132 @@
+Doing changes in python-pipeline\object_pose_estimator\constants.py, lines 9–13
+
+Original values from old Component 
+# Kalman filter noise 
+FPS                    = 30.0
+PROCESS_NOISE_POSITION = 0.5    # m² per tick				
+PROCESS_NOISE_VELOCITY = 20     # (m/s)² per tick
+MEASUREMENT_NOISE_POSITION = 0.005  # m²
+OCCLUSION_R_SCALE      = 2000
+VELOCITY_ZERO_THRESH   = 0.05   # m/s — zero velocity below this on OCC entry
+
+
+Looking at the baseline in apple occlusion, it was seen that in v it had big problems with one wrong measurement before full occlusion that caused drift, since it assumed a velocity that shouldn't be there. A smaller Q_vel should tell the filter that the velocity changes slower, so one wrong measurement should no longer create such a large velocity.
+
+Test 1: Decreased PROCESS_NOISE_VELOCITY from 20 to 0.2 
+Result: looking at apple-occlusion, in u it is worse, it Estimates the velocity to small, so bigger jump when reoucuring after occlusions In u the apple really moves, and its velocity changes. With a small Q_vel, the filter adapts its velocity too slowly to these real changes, so it lags behind and the jump at reappearance becomes larger.
+
+in v it seems better, Estimates the velocity more accurately, doesnt seem to take the measurement value with big offset as much into acocunt  
+Maybe it would be better to be able to tune for u and v with different weights, seem that here u need to trust measurements more and v need to trust model more, or maybe both need to trust modell more. Will try that.the model
+Question: Can we assume that it is more normal with changes in x than in y, or is that just the case for this specific data?
+
+Test 2: Changed PROCESS_NOISE_VELOCITY to 2  
+Result: feels like test, it is still a bad compromise where one is better and one is worse than the baseline and the opposite for test 1 
+=> no single value on Q_vel seem to fit both u and v
+
+Duing more test changes the model was trusted more
+=> makes v better and u worse. 
+v: the errors come from bad measurements (outliers, the wrong object) =>should trust the model more
+u: the object really moves (the hand, or the robot moving sideways) => trusting the model more makes it lag, takes longer time to adapt to Changes in velocity.
+
+Conclusion: filter needs to listen to the measurements enough to follow real changes in velocity (u), but not so much that a single wrong measurement creates a false velocity (v). 
+
+Test 3: Changed so we can have diff weights on x,y,z , where x correspond to u and y to v 
+       Before (in kalman_tracker.py) self.Q = np.diag([process_noise_pos] * 3 + [process_noise_vel] * 3)
+updated:         self.Q = np.diag([process_noise_pos[0], process_noise_pos[1], process_noise_pos[2],
+                          process_noise_vel[0], process_noise_vel[1], process_noise_vel[2]])
+
+PROCESS_NOISE_POSITION = [0.5, 0.5, 0.5]
+PROCESS_NOISE_VELOCITY = [20, 0.2, 20] so best seen value for u resp v so far, kept values for z 
+
+so allows more change in velocity for u than v 
+
+Result: u looks like baseline now, quite good. v is better, but still a lot of drift 
+
+Test 4: decrease process noise for y (velocity)
+PROCESS_NOISE_POSITION = keept same as test 3 
+PROCESS_NOISE_VELOCITY = [20, 0.01, 20] 
+no huge change, v still lokes quite noisy overall, psoition follows measurement to much so needs to trust model more on position
+
+Test 5: decrease process noise for y (position)
+
+PROCESS_NOISE_POSITION = [0.5, 0.01, 0.5] 
+PROCESS_NOISE_VELOCITY = keept same as test 4 
+Was worse, still noisy, bigger drift 
+
+
+Lowering Q_pos did not help, so Q_pos stays at 0.5.
+best values so far is Q_pos = 0.5, Q_vel = [20, 0.2, 20].
+
+
+Test 6:
+tried best values on banana, movin robot, made almost no diffference if even any diff
+
+
+conclusion(????): tuning Q can't separate bad measurements from good ones, tuning q might not be the right answer, or at least not the only answer. can it be that q should be tuned for position to trust model more than measurement but then add some kind of check that removes or thrust bad measurements less . maybe we should play more with the occlusion ratio scaling . howeveeeer that could cause to still have wrong measurements since if occlsion ratio is normal just wrong object detectd, it will be a wrong measurment that is still trusted 
+
+conclusion: still to complicated process to comaopre results,only this took hours to go thru comapre Pictures (and then at start only compared one data, then at end comapred with one more), to many things in foldr in Another olfder in Another folder and so on , hard to find 
+
+l
+
+----------------------------
+New week, new possibilities! :)
+Tried adding outlier rejection, if eucelidian distance is over 20 cm betweenmeasurement and prediction, rejected 24 times for banan moving robot, 0 times for apple occlusion 
+Realized this comparision might not be good for when object reocurs, because if it has drifted and reapears, measurement (that is maybe correct) will be determined as outlier since it is far away from prediction 
+maybe try in pixels instead of m 
+
+
+TEST 7
+Two tests: Outlier rejection with reset after 4 rejections in a row. apple-occlusion: 7 cm; banana-moving-robot: 20 cm.
+Result: After a full occlusion the filter keeps its (wrong) velocity, and when the object comes back (partly occluded), the correct measurements are rejected because the drifted prediction is far away. The filter then stays wrong for several steps until the reset. In banana-moving-robot all 8 rejections came in two blocks of 4 after occlusions.
+Conclusion: A fixed distance limit doesn't work after occlusions, because the prediction is uncertain after a long period without measurements.
+Hypothesis: Rejection should only be used when the filter has recently had measurements. Right after an occlusion, the measurement should be trusted.
+
+TEST 8
+Change:
+Added a state check to the outlier rejection. The Kalman tracker now receives the tracking state each step. Outlier rejection is skipped for the first measurement after a full occlusion, since if the prediction has drifted, the measurement is more reliable. In all other states, measurements further than the outlier distance from the prediction are rejected, with a reset after a set number of rejections in a row. still 4 rejections and 7 cm outlier distance for apple occlusion 
+
+Result(apple occ):
+5 rejections in total, including one block of 4 in a row that triggered a reset. The partially occluded part after a full occlusion is better now. However, the largest outlier seen in the image is still not rejected, so the filter still gets a wrong velocity and drifts during the occlusion.
+
+thought: largest outlier is large in the image but maybe not that big in 3D. that takes me back to thought about the rejection should be done in image coordinates (pixels), which also makes easier to look at picture to determine outlier distance 
+
+maybe later: try outlier rejection with separate pixel limits for u and v instead of one combined distance
+
+
+TEST 9
+Change: to have outlier check in pixels instead of cm 
+
+20 px as outlier boundary 
+
+Result: v is better: the wrong measurement before the first occlusion is rejected, so the filter no longer gets a false velocity and doesn't drift in v during the occlusion. The estimate is still noisy overall. u became clearly worse: the filter gets a lower velocity than the object really has, so it lags during the occlusion.
+Interpretation: the rejected measurements were wrong in v (the arm), but their u value was probably fine. Since the whole measurement is rejected
+
+next step: reject per direction instead of the whole measurement. If only v is an outlier, still use u?
+
+
+TEST 10
+
+Change: added outlier rejection per direction. If only u or only v is an outlier (more than 20 px from the prediction), only that direction is ignored (very large R for that axis), while the other direction is still used. If both are outliers, the whole update is skipped, as latest test (test 9).
+Result (apple-occlusion): in the v it is better. The drift is possibly a bit smaller, and above all the estimate ends up at the right height and is much less affected by the outlier than before. u is about unchanged: it still lags (the velocity is too low). The measured 2D error is about the same. The estimate is still noisy overall, especially in v, and follows the measurements too much . also seems like it is especially in patly occldued parts where it trust measurements to Little 
+
+hypothesis: try decreasing the scaling factor for partly occluded
+
+HOWEVER result (banana moving robot) it is really really bad , maybe not that big of change in v, either for better or worse, but in u it misses important measuremetns because it rejects and then it first gets 0 vel when it should have, the it jumps so the right velocity after full occlusion is over and then it tiscks to that over the coming partly ocluded region which should have zer o vel, then it get zero vel when going in to fully ocl
+
+thought result was strange, it rejected to many u in row, investigated code, saw missed doing nr of rejectiosn check in the different cases
+
+TEST 11 
+change:¨fixed code, added max nr of reejctions in a row in all cases 
+
+If one direction is rejected too many times in a row, it is accepted again (normal update). A reset (initialize) is still only done when both u and v are rejected too many times in a row.
+
+result:apple occlusion feels quite the same, banan robot moving stil sucks, almsot liek baseline but chnsge direction of one velcoity. comapred to test 10 results it is slighly better less lag in u but still to much lag. and in v still to noisy and in second fully occlusion gets wrong vleocit thrugout whole fully ocluded aread, then goes back wuite Quick when partly occluded 
+
+isnt that almost like in apple occlsuion,need to listen more to meas in u and less in y? and it is mostly in parlty occluded. but in y overall need to trust measuremetn less 
+
+
+The lag in u i think is mostly in partly occluded regions and Think is caused by to big OCCLUSION_R_SCALE (2000) making the filter ignore the measurements there. A smaller scale lets the filter follow real sideways motion, while the outlier rejection still protects against wrong measurements.
+
+TEST 12 
+decrease scaling factor from 2000 to 200 
+
