@@ -42,14 +42,16 @@ class GroundingDinoCore:
         self._gdino.eval()
 
     def detect(self, image_rgb, categories):
-        # The original callback performs this resize before detection/SAM2.
         image = np.asarray(image_rgb, dtype=np.uint8)
         image = cv2.resize(image, (SEGMENTATION_WIDTH, SEGMENTATION_HEIGHT))
         detections = []
         for category in categories:
-            for box, score in self._gdino_detect(image, category):
+            boxes = self._gdino_detect(image, category)
+            if boxes:                                            # NY: bara den starkaste per prompt
+                box, score = max(boxes, key=lambda b: b[1])
                 detections.append(dict(category=category, box=box, score=score))
         return image, detections
+
 
     def _gdino_detect(self, image_rgb: np.ndarray, category: str):
         """Run Grounding-DINO on image_rgb for category text prompt.
@@ -236,3 +238,361 @@ class Segmenter:
         bbox = np.array([xs.min(), ys.min(), xs.max(), ys.max()], dtype=np.float32)
         return mask, bbox, score
 
+
+class YoloWorldCore:
+    def __init__(self, weights='yolov8s-worldv2.pt', box_thresh=0.10, device=None):
+        global torch, cv2
+        import torch, cv2
+        from ultralytics import YOLOWorld
+        self._device = device or _pick_device()
+        self._box_thresh = box_thresh
+        self._model = YOLOWorld(weights)
+        self._classes = None
+
+    def detect(self, image_rgb, categories):
+        image = cv2.resize(np.asarray(image_rgb, np.uint8), (SEGMENTATION_WIDTH, SEGMENTATION_HEIGHT))
+        if list(categories) != self._classes:
+            self._classes = list(categories)
+            self._model.set_classes(self._classes)
+        r = self._model.predict(np.ascontiguousarray(image[:, :, ::-1]),   # RGB -> BGR
+                                conf=self._box_thresh, verbose=False,
+                                device=0 if self._device == 'cuda' else self._device)[0]
+        dets = []
+        for box, score, cls in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy(),
+                                   r.boxes.cls.cpu().numpy().astype(int)):
+            dets.append(dict(category=self._classes[cls], box=tuple(int(v) for v in box), score=float(score)))
+        return image, dets
+
+
+class YoloWorldDetector(ObjectDetector):        # ärver __call__, save_result, annotate, synchronize
+    def __init__(self, weights='yolov8s-worldv2.pt', confidence=0.10, device=None, categories=None):
+        self.core = YoloWorldCore(weights, confidence, device)
+        self.model_id, self.confidence = weights, confidence
+        self.device = self.core._device
+        self.categories = list(categories)
+
+
+
+
+
+
+
+
+class YoloECore:
+    """Same interface as GroundingDinoCore, plus masks saved in last_masks."""
+    def __init__(self, weights='yoloe-11s-seg.pt', box_thresh=0.10, device=None):
+        global torch, cv2
+        import torch, cv2
+        from ultralytics import YOLOE
+        self._device = device or _pick_device()
+        self._box_thresh = box_thresh
+        self._model = YOLOE(weights)
+        self._classes = None
+        self.last_masks = []          # [(mask_320x240 uint8, score), ...] same order as detections
+
+    def detect(self, image_rgb, categories):
+        image = cv2.resize(np.asarray(image_rgb, np.uint8), (SEGMENTATION_WIDTH, SEGMENTATION_HEIGHT))
+        if list(categories) != self._classes:
+            self._classes = list(categories)
+            self._model.set_classes(self._classes, self._model.get_text_pe(self._classes))
+        r = self._model.predict(np.ascontiguousarray(image[:, :, ::-1]),   # RGB -> BGR
+                                conf=self._box_thresh, retina_masks=True, verbose=False,
+                                device=0 if self._device == 'cuda' else self._device)[0]
+        detections, self.last_masks = [], []
+        if r.masks is not None:
+            masks = r.masks.data.cpu().numpy()                 # (N, 240, 320)
+            boxes = r.boxes.xyxy.cpu().numpy()
+            scores = r.boxes.conf.cpu().numpy()
+            classes = r.boxes.cls.cpu().numpy().astype(int)
+            for k in range(len(boxes)):
+                detections.append(dict(category=self._classes[classes[k]],
+                                       box=tuple(int(v) for v in boxes[k]),
+                                       score=float(scores[k])))
+                self.last_masks.append(((masks[k] > 0.5).astype(np.uint8), float(scores[k])))
+        return image, detections
+
+
+class YoloEDetector(ObjectDetector):
+    """ObjectDetector with a YOLOE core; all other methods are inherited."""
+    def __init__(self, weights='yoloe-11s-seg.pt', confidence=0.10, device=None, categories=None):
+        if not categories:
+            raise ValueError('Set nonempty category prompts')
+        self.core = YoloECore(weights, confidence, device)
+        self.model_id, self.confidence = weights, confidence
+        self.device = self.core._device
+        self.categories = list(categories)
+
+
+# ---------------------------------------------------------------------------
+# More detectors. Every core has the same interface as GroundingDinoCore:
+#   detect(image_rgb, categories) -> (image_320x240, [dict(category, box, score)])
+# Cores with a built-in mask also keep last_masks = [(mask_320x240, score), ...]
+# in the same order as the detections (used by best_mask, like YOLOE).
+# ---------------------------------------------------------------------------
+
+# Models with the 80 fixed COCO classes map the prompt to the nearest COCO class.
+# A prompt without a COCO class (any 'box') gives no detections.
+COCO_FOR_PROMPT = {'apple': 'apple', 'green apple': 'apple', 'red apple': 'apple',
+                   'banana': 'banana', 'yellow banana': 'banana',
+                   'mug': 'cup', 'cup': 'cup', 'coffee mug': 'cup'}
+
+# Open Images V7 (601 fixed classes) has a 'Box' class, so every recording can be tested.
+OIV7_FOR_PROMPT = {'apple': 'Apple', 'green apple': 'Apple', 'red apple': 'Apple',
+                   'banana': 'Banana', 'yellow banana': 'Banana',
+                   'mug': ('Mug', 'Coffee cup'), 'cup': ('Mug', 'Coffee cup'), 'coffee mug': ('Mug', 'Coffee cup'),
+                   'box': 'Box', 'brown box': 'Box', 'red box': 'Box', 'small box': 'Box', 'cardboard box': 'Box',
+                   'brown cardboard box': 'Box', 'small cardboard box': 'Box', 'carton': 'Box', 'package': 'Box'}
+CLASS_MAPS = {'coco': COCO_FOR_PROMPT, 'oiv7': OIV7_FOR_PROMPT}   # by vocabulary in DETECTOR_MODELS
+
+
+def _resized(image_rgb):
+    import cv2
+    return cv2.resize(np.asarray(image_rgb, np.uint8), (SEGMENTATION_WIDTH, SEGMENTATION_HEIGHT))
+
+
+def _device_name(device):
+    global torch
+    import torch
+    return device or _pick_device()
+
+
+class UltralyticsCocoCore:
+    """YOLO11/YOLO26 (-seg) or RT-DETR with the 80 COCO classes, or YOLOv8 with the
+    601 Open Images V7 classes (class_map=OIV7_FOR_PROMPT) (ultralytics)."""
+    def __init__(self, weights, box_thresh=0.25, device=None, rtdetr=False, class_map=None):
+        from ultralytics import RTDETR, YOLO
+        self._device = _device_name(device)
+        self._box_thresh = box_thresh
+        self._model = (RTDETR if rtdetr else YOLO)(weights)
+        self._class_map = class_map or COCO_FOR_PROMPT
+        self.last_masks = []
+
+    def detect(self, image_rgb, categories):
+        image = _resized(image_rgb)
+        self.last_masks = []
+        wanted = {}   # fixed class name -> prompt (a prompt may accept several classes, e.g. Mug / Coffee cup)
+        for c in categories:
+            classes = self._class_map.get(c, ())
+            for name in (classes,) if isinstance(classes, str) else classes:
+                wanted[name] = c
+        if not wanted:
+            return image, []
+        r = self._model.predict(np.ascontiguousarray(image[:, :, ::-1]), conf=self._box_thresh, retina_masks=True,
+                                verbose=False, device=0 if self._device == 'cuda' else self._device)[0]
+        masks = r.masks.data.cpu().numpy() if r.masks is not None else None
+        detections = []
+        for k, (box, score, cls) in enumerate(zip(r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy(),
+                                                  r.boxes.cls.cpu().numpy().astype(int))):
+            if r.names[cls] in wanted:
+                detections.append(dict(category=wanted[r.names[cls]], box=tuple(int(v) for v in box), score=float(score)))
+                if masks is not None:
+                    self.last_masks.append(((masks[k] > 0.5).astype(np.uint8), float(score)))
+        return image, detections
+
+
+class Owlv2Core:
+    """OWLv2: open vocabulary (text prompt), boxes only (Hugging Face transformers)."""
+    def __init__(self, model_id='google/owlv2-base-patch16-ensemble', box_thresh=0.10, device=None):
+        from transformers import Owlv2ForObjectDetection, Owlv2Processor
+        self._device = _device_name(device)
+        self._box_thresh = box_thresh
+        self._processor = Owlv2Processor.from_pretrained(model_id)
+        self._model = Owlv2ForObjectDetection.from_pretrained(model_id).to(self._device).eval()
+
+    def detect(self, image_rgb, categories):
+        image = _resized(image_rgb)
+        texts = [[f'a photo of a {c}' for c in categories]]
+        inputs = self._processor(text=texts, images=PILImage.fromarray(image), return_tensors='pt').to(self._device)
+        with torch.no_grad():
+            outputs = self._model(**inputs)
+        side = max(SEGMENTATION_WIDTH, SEGMENTATION_HEIGHT)   # OWLv2 pads to a square (bottom/right)
+        target_sizes = torch.tensor([[side, side]], device=self._device)
+        # transformers 5.x: post_process_grounded_object_detection; older: post_process_object_detection
+        post = (getattr(self._processor, 'post_process_grounded_object_detection', None)
+                or getattr(self._processor, 'post_process_object_detection', None)
+                or self._processor.image_processor.post_process_object_detection)
+        result = post(outputs=outputs, threshold=self._box_thresh, target_sizes=target_sizes)[0]
+        detections = []
+        for box, score, label in zip(result['boxes'].cpu().numpy(), result['scores'].cpu().numpy(),
+                                     result['labels'].cpu().numpy()):
+            x1, y1, x2, y2 = (int(v) for v in box)
+            detections.append(dict(category=categories[int(label)], score=float(score),
+                                   box=(x1, y1, min(x2, SEGMENTATION_WIDTH - 1), min(y2, SEGMENTATION_HEIGHT - 1))))
+        return image, detections
+
+
+class OmDetTurboCore:
+    """OmDet-Turbo: open vocabulary (text prompt), real-time hybrid detector (Swin-T backbone,
+    RT-DETR-style encoder/decoder), boxes only (Hugging Face transformers; needs timm)."""
+    def __init__(self, model_id='omlab/omdet-turbo-swin-tiny-hf', box_thresh=0.10, device=None):
+        from transformers import AutoProcessor, OmDetTurboForObjectDetection
+        self._device = _device_name(device)
+        self._box_thresh = box_thresh
+        self._processor = AutoProcessor.from_pretrained(model_id)
+        self._model = OmDetTurboForObjectDetection.from_pretrained(model_id).to(self._device).eval()
+
+    def detect(self, image_rgb, categories):
+        image = _resized(image_rgb)
+        labels = [list(categories)]
+        inputs = self._processor(images=PILImage.fromarray(image), text=labels, return_tensors='pt').to(self._device)
+        with torch.no_grad():
+            outputs = self._model(**inputs)
+        result = self._processor.post_process_grounded_object_detection(
+            outputs, text_labels=labels, threshold=self._box_thresh,
+            target_sizes=[(SEGMENTATION_HEIGHT, SEGMENTATION_WIDTH)])[0]
+        detections = []
+        for box, score, label in zip(result['boxes'].cpu().numpy(), result['scores'].cpu().numpy(),
+                                     result['text_labels']):
+            x1, y1, x2, y2 = (int(v) for v in box)
+            detections.append(dict(category=label, score=float(score),
+                                   box=(max(x1, 0), max(y1, 0), min(x2, SEGMENTATION_WIDTH - 1),
+                                        min(y2, SEGMENTATION_HEIGHT - 1))))
+        return image, detections
+
+
+class MaskRcnnCore:
+    """torchvision Mask R-CNN (two-stage, COCO classes) with its own masks.
+    masks=False: Faster R-CNN (same two-stage design, boxes only -> SAM2 makes the mask)."""
+    def __init__(self, box_thresh=0.25, device=None, masks=True):
+        from torchvision.models.detection import (FasterRCNN_ResNet50_FPN_V2_Weights, MaskRCNN_ResNet50_FPN_V2_Weights,
+                                                  fasterrcnn_resnet50_fpn_v2, maskrcnn_resnet50_fpn_v2)
+        self._device = _device_name(device)
+        self._box_thresh = box_thresh
+        weights = (MaskRCNN_ResNet50_FPN_V2_Weights if masks else FasterRCNN_ResNet50_FPN_V2_Weights).DEFAULT
+        build = maskrcnn_resnet50_fpn_v2 if masks else fasterrcnn_resnet50_fpn_v2
+        self._names = weights.meta['categories']
+        self._model = build(weights=weights, box_score_thresh=box_thresh).to(self._device).eval()
+        self.last_masks = []
+
+    def detect(self, image_rgb, categories):
+        image = _resized(image_rgb)
+        self.last_masks = []
+        wanted = {COCO_FOR_PROMPT[c]: c for c in categories if c in COCO_FOR_PROMPT}
+        if not wanted:
+            return image, []
+        tensor = torch.from_numpy(image).permute(2, 0, 1).float().div(255).to(self._device)
+        with torch.no_grad():
+            out = self._model([tensor])[0]
+        detections = []
+        masks = out['masks'].cpu().numpy() if 'masks' in out else [None] * len(out['boxes'])
+        for box, score, label, mask in zip(out['boxes'].cpu().numpy(), out['scores'].cpu().numpy(),
+                                           out['labels'].cpu().numpy(), masks):
+            name = self._names[int(label)]
+            if name in wanted and score >= self._box_thresh:
+                detections.append(dict(category=wanted[name], box=tuple(int(v) for v in box), score=float(score)))
+                if mask is not None:
+                    self.last_masks.append(((mask[0] > 0.5).astype(np.uint8), float(score)))
+        return image, detections
+
+
+class CoreDetector(ObjectDetector):
+    """ObjectDetector with any core above; all other methods are inherited."""
+    def __init__(self, core, model_id, confidence, categories):
+        if not categories:
+            raise ValueError('Set nonempty category prompts')
+        self.core = core
+        self.model_id, self.confidence = model_id, confidence
+        self.device = core._device
+        self.categories = list(categories)
+
+
+# ---------------------------------------------------------------------------
+# All selectable detectors, in one place. Used by offline_runner (DETECTOR),
+# run_batch.py, start.py, detection_check.py and prompt_search.py.
+#   builtin_mask=True  -> the detector's own mask is used (no SAM2)
+#   builtin_mask=False -> SAM2 makes the mask from the box
+#   confidence          default threshold when nothing else is set
+# Add a model: one line here.
+# ---------------------------------------------------------------------------
+DETECTOR_MODELS = {
+    'gdino':     dict(label='Grounding DINO', kind='gdino', weights='IDEA-Research/grounding-dino-tiny',
+                      confidence=0.25, builtin_mask=False, vocabulary='open', family='transformer'),
+    'owlv2':     dict(label='OWLv2', kind='owlv2', weights='google/owlv2-base-patch16-ensemble',
+                      confidence=0.10, builtin_mask=False, vocabulary='open', family='transformer'),
+    'omdet-turbo': dict(label='OmDet-Turbo', kind='omdet', weights='omlab/omdet-turbo-swin-tiny-hf',   # needs timm
+                      confidence=0.30, builtin_mask=False, vocabulary='open', family='hybrid'),
+    'yoloworld': dict(label='YOLO-World', kind='yoloworld', weights='yolov8s-worldv2.pt',
+                      confidence=0.10, builtin_mask=False, vocabulary='open', family='one-stage'),
+    'yoloe':     dict(label='YOLOE-11s', kind='yoloe', weights='yoloe-11s-seg.pt',
+                      confidence=0.10, builtin_mask=True, vocabulary='open', family='one-stage'),
+    'yoloe-m':   dict(label='YOLOE-11m', kind='yoloe', weights='yoloe-11m-seg.pt',
+                      confidence=0.10, builtin_mask=True, vocabulary='open', family='one-stage'),
+    'yoloe-l':   dict(label='YOLOE-11l', kind='yoloe', weights='yoloe-11l-seg.pt',
+                      confidence=0.10, builtin_mask=True, vocabulary='open', family='one-stage'),
+    'yoloe26-s': dict(label='YOLOE-26s', kind='yoloe', weights='yoloe-26s-seg.pt',
+                      confidence=0.10, builtin_mask=True, vocabulary='open', family='one-stage'),
+    'yoloe26-m': dict(label='YOLOE-26m', kind='yoloe', weights='yoloe-26m-seg.pt',
+                      confidence=0.10, builtin_mask=True, vocabulary='open', family='one-stage'),
+    'yoloe26-l': dict(label='YOLOE-26l', kind='yoloe', weights='yoloe-26l-seg.pt',
+                      confidence=0.10, builtin_mask=True, vocabulary='open', family='one-stage'),
+    'rtdetr':    dict(label='RT-DETR', kind='rtdetr', weights='rtdetr-l.pt',
+                      confidence=0.25, builtin_mask=False, vocabulary='coco', family='transformer'),
+    'yolo11seg': dict(label='YOLO11-seg', kind='yolo-coco', weights='yolo11m-seg.pt',
+                      confidence=0.25, builtin_mask=True, vocabulary='coco', family='one-stage'),
+    'yolo26seg': dict(label='YOLO26-seg', kind='yolo-coco', weights='yolo26m-seg.pt',
+                      confidence=0.25, builtin_mask=True, vocabulary='coco', family='one-stage'),
+    'yolov8-oiv7': dict(label='YOLOv8-OIV7', kind='yolo-oiv7', weights='yolov8l-oiv7.pt',   # boxes only -> SAM2
+                      confidence=0.25, builtin_mask=False, vocabulary='oiv7', family='one-stage'),
+    'maskrcnn':  dict(label='Mask R-CNN', kind='maskrcnn', weights='maskrcnn_resnet50_fpn_v2',
+                      confidence=0.25, builtin_mask=True, vocabulary='coco', family='two-stage'),
+    'fasterrcnn': dict(label='Faster R-CNN', kind='fasterrcnn', weights='fasterrcnn_resnet50_fpn_v2',   # boxes only -> SAM2
+                      confidence=0.25, builtin_mask=False, vocabulary='coco', family='two-stage'),
+}
+
+
+def detector_label(name):
+    return DETECTOR_MODELS.get(name, {}).get('label', name or 'Detection')
+
+
+def uses_builtin_mask(name):
+    """True when the detector makes its own masks (no SAM2 in the pipeline)."""
+    return bool(DETECTOR_MODELS.get(name, {}).get('builtin_mask'))
+
+
+def make_detector(name, categories, confidence=None, device=None, weights=None):
+    """Build any detector in DETECTOR_MODELS by name."""
+    if name not in DETECTOR_MODELS:
+        raise ValueError(f"Unknown detector '{name}'. Choose one of: {', '.join(DETECTOR_MODELS)}")
+    spec = DETECTOR_MODELS[name]
+    confidence = spec['confidence'] if confidence is None else confidence
+    weights = weights or spec['weights']
+    kind = spec['kind']
+    if kind == 'gdino':
+        return ObjectDetector(weights, confidence, device, categories)
+    if kind == 'yoloworld':
+        return YoloWorldDetector(weights, confidence, device, categories)
+    if kind == 'yoloe':
+        return YoloEDetector(weights, confidence, device, categories)
+    if kind == 'owlv2':
+        core = Owlv2Core(weights, confidence, device)
+    elif kind == 'omdet':
+        core = OmDetTurboCore(weights, confidence, device)
+    elif kind == 'fasterrcnn':
+        core = MaskRcnnCore(confidence, device, masks=False)
+    elif kind == 'rtdetr':
+        core = UltralyticsCocoCore(weights, confidence, device, rtdetr=True)
+    elif kind == 'yolo-coco':
+        core = UltralyticsCocoCore(weights, confidence, device)
+    elif kind == 'yolo-oiv7':
+        core = UltralyticsCocoCore(weights, confidence, device, class_map=OIV7_FOR_PROMPT)
+    elif kind == 'maskrcnn':
+        core = MaskRcnnCore(confidence, device)
+    else:
+        raise ValueError(f'Unknown kind {kind!r} for {name}')
+    suffix = {'coco': ' (COCO)', 'oiv7': ' (Open Images V7)'}.get(spec['vocabulary'], '')
+    return CoreDetector(core, f'{weights}{suffix}', confidence, categories)
+
+
+def best_mask(masks, shape, min_score):
+    """Same output as Segmenter.segment: (full-res mask, bbox, score) or Nones."""
+    import cv2
+    if not masks:
+        return None, None, None
+    mask, score = max(masks, key=lambda m: m[1])
+    if score < min_score:
+        return None, None, score
+    mask = cv2.resize(mask, (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST)
+    ys, xs = np.where(mask > 0)
+    if len(xs) == 0:
+        return None, None, score
+    return mask, np.array([xs.min(), ys.min(), xs.max(), ys.max()], np.float32), score

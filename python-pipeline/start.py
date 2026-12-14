@@ -44,9 +44,10 @@ CATEGORIES_BY_SCENARIO = {
     'apple-occlusion': ['apple'],
     'banana-moving-robot': ['banana'],
     'banana-rotation': ['banana'],
-    'big-box-moving-arm': ['box'],
-    'box-moving-arm': ['box'],
-    'box-rotation': ['box'],
+    # Box prompts describe the target box (a plain 'box' also matches other boxes in the room):
+    'big-box-moving-arm': ['brown box'],   # was 'box'
+    'box-moving-arm': ['red box'],         # was 'box'
+    'box-rotation': ['small box'],         # was 'box'
     'mug-clutter': ['mug'],
     'mug-occlusion': ['mug'],
     'mug-rotation': ['mug'],
@@ -201,7 +202,7 @@ def run_recording(recording, detector, run_folder):
     wall_seconds = perf_counter() - wall_start
     summary = performance_summary(latencies, wall_seconds)
     summary.update(recording=recording.name, status='complete', model=detector.model_id,
-                   device=detector.device, object_categories=categories, confidence_threshold=CONFIDENCE,
+                   device=detector.device, object_categories=categories, confidence_threshold=detector.confidence,
                    warmup_frames=WARMUP_FRAMES, warmup_seconds=warmup_seconds,
                    configured_model_input_short_edge=MODEL_INPUT_SHORT_EDGE, configured_cpu_threads=CPU_THREADS,
                    source_clock=timing['clock'], source_fps=timing['source_fps'],
@@ -260,29 +261,50 @@ def main():
             return
         if test_mode in ('1', '2', '3', '4', '5'):
             break
-    if test_mode != '1':
-        from object_pose_estimator import offline_runner
-        if test_mode == '2':
-            offline_runner.full_pipeline_test(recording, sys.modules[__name__])
-            return
+    from contextlib import nullcontext
+    from object_pose_estimator import offline_runner
+    stage = {'1': 'detection', '2': 'full-pipeline', '3': 'segmentation',
+             '4': '3d-measurements', '5': 'kalman-only'}[test_mode]
+    source = None
+    if test_mode in ('3', '4', '5'):
         source = offline_runner.select_stage_input(recording, test_mode)
         if source is None:
             return
-        if test_mode == '3':
-            offline_runner.segment_saved(recording, source)
-        elif test_mode == '4':
-            offline_runner.prepare_cache(recording=recording, segments_folder=source)
-        else:
-            offline_runner.replay_filter(source, recording=recording)
+        detector_name = offline_runner.detector_of(source)   # tests 3-5 inherit the input's detector
+        print(f'Input detector: {detector_name}')
+        if test_mode in ('3', '4') and offline_runner.uses_builtin_mask(detector_name):
+            print(offline_runner.YOLOE_SAM2_MESSAGE)
+            return
+    else:
+        detector_name = offline_runner.DETECTOR
+    # Run folders are <detector>_<test>[_<suffix>]; ask if that folder already exists.
+    action, suffix = offline_runner.ask_existing(OUTPUT_FOLDER, recording.name, detector_name, stage)
+    if action == 'skip':
         return
+    target = offline_runner.run_folder(OUTPUT_FOLDER, recording.name, detector_name, stage)
+    with offline_runner.replacing(target) if action == 'replace' else nullcontext():
+        if test_mode == '1':
+            detection_test(recording, offline_runner, suffix)
+        elif test_mode == '2':
+            offline_runner.full_pipeline_test(recording, sys.modules[__name__], suffix=suffix)
+        elif test_mode == '3':
+            offline_runner.segment_saved(recording, source, suffix=suffix)
+        elif test_mode == '4':
+            offline_runner.prepare_cache(recording=recording, segments_folder=source, suffix=suffix)
+        else:
+            offline_runner.replay_filter(source, recording=recording, suffix=suffix)
+
+
+def detection_test(recording, offline_runner, suffix=None):
+    """Test 1: object detection only, with DETECTOR from offline_runner.py."""
     selected = [recording]
     model_start = perf_counter()
-    detector = ObjectDetector(GDINO_MODEL, CONFIDENCE, DEVICE, OBJECT_CATEGORIES)
+    # Same detector choice as test 2: DETECTOR in offline_runner.py.
+    # For 'gdino' this is ObjectDetector(GDINO_MODEL, CONFIDENCE, DEVICE, ...) + configure_cpu, as before.
+    detector = offline_runner.make_detector(sys.modules[__name__], OBJECT_CATEGORIES)
     print(f'Model device: {detector.device}', flush=True)
-    detector.configure_cpu(MODEL_INPUT_SHORT_EDGE, CPU_THREADS)
     model_load_seconds = perf_counter() - model_start
-    run_folder = OUTPUT_FOLDER / recording.name / (datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + uuid4().hex[:8] + '_detection')
-    run_folder.mkdir(parents=True, exist_ok=False)
+    run_folder = offline_runner.new_run(OUTPUT_FOLDER, 'detection', recording.name, offline_runner.DETECTOR, suffix)
     print(f'Test output: {run_folder}', flush=True)
     summaries = []
     for recording in selected:

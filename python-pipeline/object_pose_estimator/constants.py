@@ -1,27 +1,34 @@
-# Camera intrinsics (not used?, not same as in bags )
+# Camera intrinsics
 FX = 525.0
 FY = 525.0
 CX = 160.0
 CY = 120.0
 
-# Camera intrinsics from bags 
+# Kalman filter noise 
+FPS                    = 30.0
+PROCESS_NOISE_POSITION = 0.5    # m² per tick
+PROCESS_NOISE_VELOCITY = 20     # (m/s)² per tick
+MEASUREMENT_NOISE_POSITION = 0.005  # m²
+OCCLUSION_R_SCALE      = 2000
+VELOCITY_ZERO_THRESH   = 0.05   # m/s — zero velocity below this on OCC entry
+
+# Kalman filter choice: 'old' = kalman_tracker.py, 'new' = kalman_tracker_new.py
+KALMAN = 'new'
+
+if KALMAN == 'new':
+    PROCESS_NOISE_POSITION = [0.5, 0.5, 0.5]
+    PROCESS_NOISE_VELOCITY = [20, 0.2, 20]
+
+# Used only by the new Kalman filter
+OCCLUSION_R_SCALE_POS = [200, 200, 200]
+MAX_REJECTIONS_IN_ROW = 4
+OUTLIER_DISTANCE_PX_U = 40
+OUTLIER_DISTANCE_PX_V = 20
 CAMERA_FX = 570.1754289822842
 CAMERA_FY = 570.1754289822842
 CAMERA_CX = 319.5
 CAMERA_CY = 239.5
 
-# Kalman filter noise and outlier rejection
-FPS                    = 30.0
-PROCESS_NOISE_POSITION = [0.5, 0.5, 0.5] # m² per tick
-PROCESS_NOISE_VELOCITY = [20, 0.2, 20]  # (m/s)² per tick
-MEASUREMENT_NOISE_POSITION = 0.005  # m²
-OCCLUSION_R_SCALE = 2000
-OCCLUSION_R_SCALE_POS = [200, 2000, 2000] 
-VELOCITY_ZERO_THRESH   = 0.05   # m/s — zero velocity below this on OCC entry
-MAX_REJECTIONS_IN_ROW = 4 # after this many rejections, filter resets 
-OUTLIER_DISTANCE_M       = 0.07 # in m, if measurement is further than this from prediction it is rejected 
-OUTLIER_DISTANCE_PX_U = 40 # in pixels, if measurement is further than this from prediction it is rejected
-OUTLIER_DISTANCE_PX_V = 20 
 # Depth Anything EMA scaling
 DA_SCALE_EMA_ALPHA = 0.05
 DA_SCALE_CLIP      = (0.5, 2.0)

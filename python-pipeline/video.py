@@ -93,6 +93,18 @@ class TestVideo:
         if self.frame_count and (not self.path.exists() or self.path.stat().st_size == 0):
             raise RuntimeError(f'Video encoder produced no output: {self.path}')
 
+def _detector_name(summary):
+    """'gdino', 'yoloworld' or 'yoloe' from timing_summary.json. Old runs lack the field -> gdino."""
+    if summary.get('detector'):
+        return summary['detector']
+    model = str(summary.get('detection_model', '')).lower()
+    if 'yoloe' in model:
+        return 'yoloe'
+    if 'world' in model:
+        return 'yoloworld'
+    return 'gdino'
+
+
 def create_timing_plots(folder):
     """Create scientific timing plots from a completed test, without rerunning models."""
     import json
@@ -161,7 +173,8 @@ def create_timing_plots(folder):
     fig.supxlabel('All processed steps shown, including the first cold frame. Model loading excluded. Depth may be skipped in occluded frames.',fontsize=9)
     plot_folder = (folder.parent if folder.name == 'timing' else folder) / 'plots'
     plot_folder.mkdir(parents=True, exist_ok=True)
-    timing_path=plot_folder/'timing_plots.png'
+    detector = _detector_name(summary)
+    timing_path=plot_folder/f'timing_plots_{detector}.png'
     fig.savefig(timing_path,dpi=160)
     plt.close(fig)
     paths=[timing_path]
@@ -185,7 +198,7 @@ def create_timing_plots(folder):
             axes[-1].set_xlabel('Elapsed recording time (seconds)')
             fig.suptitle('Measured and filtered camera-frame positions | no ground-truth accuracy evaluation')
             fig.supxlabel('Camera/robot motion is not compensated. RGB-cloud registration remains an unverified original assumption.',fontsize=9)
-            position_path=plot_folder/'position_plots.png'
+            position_path=plot_folder/f'position_plots_{detector}.png'
             fig.savefig(position_path,dpi=160)
             plt.close(fig)
             paths.append(position_path)

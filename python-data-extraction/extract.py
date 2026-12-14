@@ -18,7 +18,7 @@ from PIL import Image
 # The project folder is the parent of this script's folder.
 # This works regardless of the terminal's current working directory.
 PROJECT_FOLDER = Path(__file__).resolve().parent.parent
-INPUT_FOLDER = PROJECT_FOLDER.parent / 'pose-estimation-data-new'
+INPUT_FOLDER = PROJECT_FOLDER.parent.parent / 'pose-estimation-data-new'
 OUTPUT_FOLDER = PROJECT_FOLDER / 'extracted-data'
 # Use a new OUTPUT_FOLDER name if that folder already exists.
 # Set to 1 for a small trial, or None to extract every message.
@@ -233,7 +233,9 @@ def extract(source, target, limit=None):
     source = source.resolve()
     target = target.resolve()
     # Search INPUT_FOLDER, including all recording subfolders.
-    databases = sorted(source.rglob('*.db3')) if source.is_dir() else [source]
+    # Skip eval/: it holds result recordings (e.g. PoseStamped) that this extractor cannot read.
+    databases = (sorted(p for p in source.rglob('*.db3') if 'eval' not in p.relative_to(source).parts)
+                 if source.is_dir() else [source])
     if not databases or not all(p.is_file() for p in databases):
         raise ValueError('No SQLite recordings found')
     if target.exists():

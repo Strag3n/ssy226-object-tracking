@@ -10,10 +10,16 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 import numpy as np
 
+from plot_timing import DETECTOR_LABELS, detector_name
+
 # VS Code: open this file and choose Run Python File.
 BASELINE = Path(__file__).resolve().parent
 RESULTS = BASELINE / 'results'
 CATEGORY = 'apple'
+# The first plotted run of this detector on a recording saves its axis limits to
+# results/<recording>/baseline_axis_limits.json; later runs on that recording reuse them.
+# Delete that file to choose another baseline.
+REFERENCE_DETECTOR = 'gdino'
 
 
 def find_run(folder):
@@ -25,45 +31,6 @@ def find_run(folder):
         if parent == RESULTS or parent == BASELINE:
             break
     return folder
-
-
-def scan_detections(folder):
-    """Return {(detection folder, recording): file} and class counts for saved detections."""
-    groups = {}
-    category_counts = {}
-    for path in folder.rglob('*.json'):
-        try:
-            row = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            continue
-        if 'detections' in row and 'source_image' in row:
-            groups.setdefault((path.parent, row['recording']), path)
-            for item in row['detections']:
-                label = item['class_name']
-                category_counts[label] = category_counts.get(label, 0) + 1
-    return groups, category_counts
-
-
-def has_filtered_position(measurements):
-    with measurements.open(encoding='utf-8') as source:
-        for line in source:
-            if line.strip():
-                return 'filtered_position' in json.loads(line)
-    return False
-
-
-def kalman_only_inputs(run, source_run):
-    """Inputs for a Kalman-only run: its own measurements.jsonl if it holds filtered
-    positions; otherwise the source run's measurements.jsonl with this run's kalman.csv."""
-    own = next(iter(sorted(run.rglob('measurements.jsonl'))), None)
-    csv_file = next(iter(sorted(run.rglob('kalman.csv'))), None)
-    if own is not None and has_filtered_position(own):
-        return own, None
-    if csv_file is not None:
-        source = own or next((p for p in (source_run / 'kalman' / 'measurements.jsonl',
-                                          source_run / 'measurements.jsonl') if p.is_file()), None)
-        return source, csv_file
-    return None, None
 
 
 def choose_saved_run():
@@ -81,16 +48,18 @@ def choose_saved_run():
             if not selected:
                 return None
             folder = Path(selected)
-            groups, category_counts = scan_detections(folder)
-            kalman_run = None
-            if not groups:
-                # Kalman-only (mode 5) runs have no detections of their own: reuse the
-                # detections from the full-pipeline run of the same recording.
-                for source_run in sorted(folder.parent.glob('*_full-pipeline'), reverse=True):
-                    groups, category_counts = scan_detections(source_run)
-                    if len(groups) == 1:
-                        kalman_run = folder
-                        break
+            groups = {}
+            category_counts = {}
+            for path in folder.rglob('*.json'):
+                try:
+                    row = json.loads(path.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    continue
+                if 'detections' in row and 'source_image' in row:
+                    groups.setdefault((path.parent, row['recording']), path)
+                    for item in row['detections']:
+                        label = item['class_name']
+                        category_counts[label] = category_counts.get(label, 0) + 1
             if len(groups) != 1:
                 messagebox.showerror('Choose one test run',
                     'No saved detections found.' if not groups else
@@ -107,23 +76,12 @@ def choose_saved_run():
                 if not reference_name:
                     continue
                 reference = Path(reference_name)
-            run = kalman_run or find_run(detection_folder)
+            run = find_run(detection_folder)
             measurements = next((p for p in (run / 'kalman' / 'measurements.jsonl',
                                              run / 'measurements.jsonl') if p.is_file()), None)
-            kalman_csv = None
-            if kalman_run is not None:
-                measurements, kalman_csv = kalman_only_inputs(run, find_run(detection_folder))
-                if measurements is None:
-                    messagebox.showerror('Kalman-only run',
-                        'No measurements.jsonl or kalman.csv found in this run.', parent=root)
-                    continue
-                print(f'Kalman-only run: {run.name}')
-                print(f'  detections from: {detection_folder}')
-                print(f'  Kalman data:     {measurements}'
-                      + (f' + {kalman_csv}' if kalman_csv else ''))
             category = max(category_counts, key=category_counts.get) if category_counts else CATEGORY
-            output = run / 'plots' / 'position_comparison.png'
-            return reference, detection_folder, output, measurements, category, kalman_csv
+            output = run / 'plots' / f'position_comparison_{detector_name(run)}.png'
+            return reference, detection_folder, output, measurements, category
     finally:
         root.destroy()
 
@@ -221,6 +179,36 @@ def read_kalman(measurements, replay):
     return raw, results, states
 
 
+def apply_baseline_limits(axes, recording, run_folder):
+    """Use the baseline run's axes for this recording, or save them if this is the baseline."""
+    limits_path = RESULTS / recording / 'baseline_axis_limits.json'
+    keys = ('u', 'v', 'error')
+    if limits_path.is_file():
+        saved = json.loads(limits_path.read_text(encoding='utf-8'))
+        start, end = saved['time']
+        for axis, key in zip(axes, keys):
+            low, high = saved[key]
+            outside = 0
+            for line in axis.get_lines():
+                x = np.asarray(line.get_xdata(), float)
+                y = np.asarray(line.get_ydata(), float)
+                shown = np.isfinite(x) & np.isfinite(y) & (x >= start) & (x <= end)
+                outside += int(np.sum(shown & ((y < low) | (y > high))))
+            if outside:
+                print(f'  Note: {outside} points outside the baseline {key} axis are not shown.')
+            axis.set_ylim(low, high)
+        axes[0].set_xlim(saved['time'])   # shared x axis: applies to all three
+        print(f'Axes from baseline: {saved["run"]}')
+    elif detector_name(run_folder) == REFERENCE_DETECTOR:
+        limits_path.parent.mkdir(parents=True, exist_ok=True)
+        limits = {key: list(axis.get_ylim()) for axis, key in zip(axes, keys)}
+        limits_path.write_text(json.dumps(dict(run=str(run_folder), time=list(axes[0].get_xlim()), **limits),
+                                          indent=2), encoding='utf-8')
+        print(f'Saved as baseline axes for {recording}: {limits_path}')
+    else:
+        print(f'No baseline axes for {recording} yet: plot its {REFERENCE_DETECTOR} run first.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('reference', nargs='?', type=Path, default=None)
@@ -238,13 +226,12 @@ def main():
         selection = choose_saved_run()
         if selection is None:
             return
-        (args.reference, args.detections, args.output, args.kalman, args.category,
-         args.kalman_csv) = selection
+        args.reference, args.detections, args.output, args.kalman, args.category = selection
     elif args.reference is None or args.detections is None:
         parser.error('Supply reference and detections paths, or run without arguments to open the folder picker.')
     if args.output is None:
         run_folder = find_run(args.detections)
-        args.output = run_folder / 'plots' / 'position_comparison.png'
+        args.output = run_folder / 'plots' / f'position_comparison_{detector_name(run_folder)}.png'
     if args.kalman_csv and not args.kalman:
         parser.error('A saved kalman.csv requires the matching measurements.jsonl.')
     if not show_plot:
@@ -275,7 +262,8 @@ def main():
     detected = np.array([box_center(detections.get(key, []), args.category) for key in keys])
 
     time = np.array([(timestamp - timestamps[0]) / 1e9 for timestamp in timestamps])
-    series = [('Grounding DINO box center', detected, '#b74918', '.')]
+    detector_label = DETECTOR_LABELS.get(detector_name(find_run(args.detections)), 'Detection')
+    series = [(f'{detector_label} box center', detected, '#b74918', '.')]
     reference_valid = np.isfinite(reference).all(axis=1)
     if args.kalman:
         before = np.array([raw.get(key, [np.nan, np.nan]) for key in keys])
@@ -327,6 +315,7 @@ def main():
         axis.grid(alpha=0.2)
     axes[0].legend(loc='best')
     axes[2].legend(loc='best')
+    apply_baseline_limits(axes, recording, find_run(args.detections))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(args.output, dpi=180, facecolor='white')
     print(args.output.resolve())

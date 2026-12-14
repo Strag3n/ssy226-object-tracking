@@ -15,6 +15,7 @@ from time import perf_counter
 import json
 import csv
 import hashlib
+import re
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -22,6 +23,7 @@ from .constants import (
     DEPTH_MODEL,
     ESTIMATION_RATE_HZ,
     FULL_OCCLUSION_THRESHOLD,
+    KALMAN,
     MAX_OCCLUDED_AGE_S,
     MEASUREMENT_NOISE_POSITION,
     MIN_MASK_AREA_PX,
@@ -35,7 +37,10 @@ from .constants import (
     SEGMENTATION_WIDTH,
     VELOCITY_ZERO_THRESH,
 )
-from .kalman_tracker import KalmanTracker
+if KALMAN == 'new':
+    from .kalman_tracker_new import KalmanTracker
+else:
+    from .kalman_tracker import KalmanTracker
 from .occlusion_state_machine import OcclusionStateMachine, TrackingState
 from .pose_helpers import (
     _correct_centroid_partial_occ,
@@ -43,6 +48,7 @@ from .pose_helpers import (
     _z_from_depth_map,
     _z_from_pointcloud,
 )
+from .observation_models import DETECTOR_MODELS, detector_label, uses_builtin_mask
 
 # ==================== EDIT SETTINGS HERE ====================
 PIPELINE_FOLDER = Path(__file__).resolve().parents[1]
@@ -53,7 +59,179 @@ DETECTION_FOLDER = PIPELINE_FOLDER.parent / 'results'
 DEVICE = 'cpu'
 MAX_STEPS = None  # e.g. 5 for initial SAM2/depth setup check; None for all.
 REQUIRE_BASELINE = False  # True rejects reduced/unknown detection resolution.
+
+DETECTOR = 'yoloe' #'gdino'   # any name in DETECTOR_MODELS (observation_models.py), e.g.
+                              # 'gdino' (original) | 'yoloworld' | 'yoloe' (YOLOE-11s) | 'yoloe-l' | 'yoloe26-l' | 'owlv2' ...
+YOLO_CONFIDENCE = {'yoloworld': 0.10, 'yoloe': 0.10}   # overrides; other detectors use their default in DETECTOR_MODELS
 # ============================================================
+
+KNOWN_DETECTORS = tuple(DETECTOR_MODELS)
+STAGES = ('detection', 'full-pipeline', 'segmentation', '3d-measurements', 'kalman-only')
+YOLOE_SAM2_MESSAGE = ('This input was made with a detector that makes its own masks (e.g. YOLOE); SAM2 '
+                      'segmentation is not needed. Use test 2 (full pipeline) for it instead.')
+_DET = '|'.join(re.escape(d) for d in sorted(KNOWN_DETECTORS, key=len, reverse=True))
+_STAGE = '|'.join(re.escape(s) for s in STAGES)
+# New run folders: <detector>_<test>[_<suffix>], e.g. yoloe_full-pipeline, gdino_full-pipeline_thresh010
+_NEW_RUN_NAME = re.compile(rf'^(?P<detector>{_DET})_(?P<stage>{_STAGE})(?:_(?P<suffix>[A-Za-z0-9-]+))?$')
+# Older run folders: <timestamp>_<id>_<test>[_<detector>][_<suffix>]
+_OLD_RUN_NAME = re.compile(rf'^\d{{8}}_\d{{6}}_[0-9a-f]{{8}}_(?P<stage>{_STAGE})'
+                           rf'(?:_(?P<detector>{_DET}))?(?:_(?P<suffix>.+))?$')
+
+
+def parse_run_name(name):
+    """{'stage', 'detector', 'suffix'} for a run folder name (new or old style), else None."""
+    match = _NEW_RUN_NAME.match(name) or _OLD_RUN_NAME.match(name)
+    return match.groupdict() if match else None
+
+
+def run_name(detector, stage, suffix=None):
+    return f'{detector}_{stage}' + (f'_{suffix}' if suffix else '')
+
+
+def run_folder(root, recording, detector, stage, suffix=None):
+    """Top folder of a run: <root>/<recording>/<detector>_<test>[_<suffix>]."""
+    return Path(root) / recording / run_name(detector, stage, suffix)
+
+
+def is_complete(run):
+    """True when a run finished; a crashed run leaves a folder without these files."""
+    stage = (parse_run_name(run.name) or {}).get('stage')
+    if stage == 'detection':
+        return (run / 'summary.json').is_file()
+    if stage == 'full-pipeline':
+        return (run / 'timing' / 'timing_summary.json').is_file()
+    if stage == 'kalman-only':
+        return (run / stage / 'metrics.json').is_file()
+    manifest = run / str(stage) / 'manifest.json'      # segmentation, 3d-measurements
+    return manifest.is_file() and json.loads(manifest.read_text(encoding='utf-8')).get('status') == 'complete'
+
+
+def clean_suffix(raw):
+    return re.sub(r'[^A-Za-z0-9-]+', '-', raw).strip('-')
+
+
+def ask_existing(root, recording, detector, stage, label=None):
+    """If <detector>_<stage> already exists, ask Replace / Keep (suffix) / Skip.
+
+    Returns (action, suffix): action is 'new', 'replace', 'keep' or 'skip'."""
+    target = run_folder(root, recording, detector, stage)
+    if not target.exists():
+        return 'new', None
+    state = '' if is_complete(target) else ' (incomplete)'
+    print(f'\n{label or recording}: "{target.name}" already exists{state}.')
+    while True:
+        answer = input('  [r] Replace (run again, then delete the old run)\n'
+                       '  [k] Keep old run and save the new one with a name suffix\n'
+                       '  [s] Skip\n  Choose r/k/s: ').strip().lower()
+        if answer == 'r':
+            return 'replace', None
+        if answer == 's':
+            return 'skip', None
+        if answer == 'k':
+            break
+    while True:
+        raw = input(f'  Name suffix (added after "_", e.g. test2): ').strip()
+        suffix = clean_suffix(raw)
+        if not suffix:
+            print('  Please type a suffix (letters, digits and "-").')
+            continue
+        if suffix != raw:
+            print(f'  Using "{suffix}".')
+        if run_folder(root, recording, detector, stage, suffix).exists():
+            print(f'  "{run_name(detector, stage, suffix)}" also exists; choose another suffix.')
+            continue
+        return 'keep', suffix
+
+
+class replacing:
+    """with replacing(folder): ...  Moves an existing run aside while the new run is made.
+
+    The old run is deleted when the block succeeds and put back when it fails
+    (a half-written new run is removed first)."""
+    def __init__(self, folder):
+        self.folder = Path(folder)
+        self.aside = self.folder.with_name(self.folder.name + '.replacing')
+
+    def __enter__(self):
+        if self.aside.exists():
+            raise FileExistsError(f'Leftover from an earlier replace: {self.aside}')
+        if self.folder.exists():
+            try:
+                self.folder.rename(self.aside)
+            except PermissionError as error:
+                raise PermissionError(
+                    f'Cannot replace "{self.folder.name}": Windows says it is in use. Close any video player, '
+                    'image viewer, Explorer window or terminal that has this folder or a file in it open, then '
+                    'run again (or choose [k] Keep with a suffix). The old run was not changed.') from error
+        return self
+
+    def __exit__(self, kind, error, traceback):
+        import shutil
+        if kind is None:
+            if self.aside.exists():
+                shutil.rmtree(self.aside)
+        else:
+            if self.folder.exists():
+                shutil.rmtree(self.folder)
+            if self.aside.exists():
+                self.aside.rename(self.folder)
+        return False
+
+
+def _detector_from_model(model):
+    raw = str(model)
+    for name, spec in DETECTOR_MODELS.items():      # exact weights first (e.g. yoloe-11l-seg.pt -> 'yoloe-l')
+        if raw == spec['weights'] or raw.startswith(spec['weights'] + ' '):
+            return name
+    model = raw.lower()
+    if 'yoloe' in model:
+        return 'yoloe'
+    if 'world' in model:
+        return 'yoloworld'
+    if 'dino' in model:
+        return 'gdino'
+    return None
+
+
+def detector_of(folder, _depth=0):
+    """Detector behind a saved run, or behind any folder inside it.
+
+    Looks at the run folder name (e.g. yoloe_full-pipeline), then at saved
+    run_info/manifest/metrics/timing files, then at the source a stage was made
+    from. Runs saved before detectors were recorded are Grounding DINO.
+    """
+    folder = Path(folder)
+    for path in (folder, *folder.parents):
+        parsed = parse_run_name(path.name)
+        if parsed and parsed['detector']:
+            return parsed['detector']
+        for info_path in (path / 'run_info.json', path / 'manifest.json', path / 'metrics.json',
+                          path / 'timing' / 'timing_summary.json', path / 'timing_summary.json'):
+            if not info_path.is_file():
+                continue
+            try:
+                info = json.loads(info_path.read_text(encoding='utf-8'))
+            except ValueError:
+                continue
+            if info.get('detector') in KNOWN_DETECTORS:
+                return info['detector']
+            found = _detector_from_model(info.get('detection_model') or info.get('model') or '')
+            if found:
+                return found
+            source = info.get('source_detection_folder')
+            if source and _depth < 3 and Path(source).exists():
+                return detector_of(Path(source), _depth + 1)
+        if parsed or path == DETECTION_FOLDER:
+            break
+    for path in folder.glob('*.json'):   # saved detection frames store their model
+        try:
+            found = _detector_from_model(json.loads(path.read_text(encoding='utf-8')).get('model', ''))
+        except ValueError:
+            continue
+        if found:
+            return found
+    return 'gdino'
+
 
 def choose(items, label):
     if not items:
@@ -234,7 +412,10 @@ def make_segmenter(device):
                      SEGMENTATION_HEIGHT, MIN_SAM_SCORE, MIN_MASK_AREA_PX)
 
 
-def segment_saved(recording, folder):
+def segment_saved(recording, folder, *, suffix=None):
+    detector = detector_of(folder)
+    if uses_builtin_mask(detector):
+        raise ValueError(YOLOE_SAM2_MESSAGE)
     saved = load_saved(folder)
     if saved[0]['recording'] != recording.name:
         raise ValueError('Saved detections belong to a different recording.')
@@ -242,7 +423,7 @@ def segment_saved(recording, folder):
     load_start = perf_counter()
     segmenter = make_segmenter(DEVICE)
     model_load_seconds = perf_counter() - load_start
-    output = new_run(DETECTION_FOLDER, 'segmentation', recording.name)
+    output = new_run(DETECTION_FOLDER, 'segmentation', recording.name, detector, suffix)
     masks = output / 'masks'
     masks.mkdir()
     samples = timer_samples(saved)
@@ -271,7 +452,7 @@ def segment_saved(recording, folder):
     wall_seconds = perf_counter() - wall_start
     (output / 'manifest.json').write_text(json.dumps(dict(
         status='complete', recording=recording.name, source_detection_folder=str(folder.resolve()),
-        dt=1/ESTIMATION_RATE_HZ, sam_model=SAM2_MODEL, frames=len(samples),
+        detector=detector, dt=1/ESTIMATION_RATE_HZ, sam_model=SAM2_MODEL, frames=len(samples),
         frames_with_masks=masks_written, model_load_seconds=model_load_seconds,
         segmentation_ms=timing_stats(durations), end_to_end_seconds=wall_seconds), indent=2), encoding='utf-8')
     print(f'Segmentation: {np.mean(durations):.2f} ms/frame | processing and export: {wall_seconds:.2f} s')
@@ -279,11 +460,18 @@ def segment_saved(recording, folder):
     return output
 
 
-def new_run(root, stage, recording):
-    run = datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + uuid4().hex[:8]
-    run_folder = root / recording / (run + '_' + stage)
-    output = run_folder if stage == 'full-pipeline' else run_folder / stage
+def new_run(root, stage, recording, detector, suffix=None):
+    """Create <root>/<recording>/<detector>_<stage>[_<suffix>] (e.g. yoloe_full-pipeline).
+
+    Refuses to overwrite: start.py / run_batch.py ask Replace / Keep / Skip first."""
+    top = run_folder(root, recording, detector or 'gdino', stage, suffix)
+    if top.exists():
+        raise FileExistsError(f'Run folder already exists: {top}')
+    output = top if stage in ('full-pipeline', 'detection') else top / stage
     output.mkdir(parents=True, exist_ok=False)
+    (top / 'run_info.json').write_text(json.dumps(dict(
+        test=stage, detector=detector, suffix=suffix,
+        created=datetime.now().isoformat(timespec='seconds')), indent=2), encoding='utf-8')
     return output
 
 
@@ -294,7 +482,7 @@ def timing_stats(durations):
                 p95_ms=float(np.percentile(durations, 95)))
 
 
-def prepare_cache(folder=None, *, recording=None, segments_folder=None):
+def prepare_cache(folder=None, *, recording=None, segments_folder=None, suffix=None):
     segments = None
     if segments_folder is not None:
         manifest = json.loads((segments_folder / 'manifest.json').read_text(encoding='utf-8'))
@@ -304,6 +492,9 @@ def prepare_cache(folder=None, *, recording=None, segments_folder=None):
         segments = {row['timestamp_ns']: row for row in (
             json.loads(line) for line in (segments_folder / 'segments.jsonl').read_text(
                 encoding='utf-8').splitlines())}
+    detector = detector_of(segments_folder if segments_folder is not None else folder)
+    if uses_builtin_mask(detector):
+        raise ValueError(YOLOE_SAM2_MESSAGE)
     saved = load_saved(folder)
     detection_setup = detection_provenance(folder)
     if REQUIRE_BASELINE and detection_setup['resolution_status'] != 'original_preprocessing':
@@ -331,8 +522,9 @@ def prepare_cache(folder=None, *, recording=None, segments_folder=None):
     load_start = perf_counter()
     model = PositionPreparation(use_saved_masks=segments is not None)
     model_load_seconds = perf_counter() - load_start
-    output = new_run(DETECTION_FOLDER, '3d-measurements', name)
+    output = new_run(DETECTION_FOLDER, '3d-measurements', name, detector, suffix)
     manifest = dict(status='preparing', source_detection_folder=str(folder.resolve()), recording=name,
+                    detector=detector,
                     detection_preprocessing=detection_setup,
                     category=category, sam_model=SAM2_MODEL, depth_model=DEPTH_MODEL,
                     source_segmentation_folder=str(segments_folder) if segments_folder else None,
@@ -427,7 +619,8 @@ def prepare_cache(folder=None, *, recording=None, segments_folder=None):
 
 def filter_step(tracker, row):
     """Original positional initialize/predict/update/reset decisions."""
-    tracker.set_state(row['state'])
+    if hasattr(tracker, 'set_state'):   # only the new Kalman filter has set_state
+        tracker.set_state(row['state'])
     if row['reset']:
         tracker.reset()
         return None, 'reset'
@@ -448,7 +641,7 @@ def filter_step(tracker, row):
     return None, 'waiting'
 
 
-def replay_filter(folder, *, recording=None):
+def replay_filter(folder, *, recording=None, suffix=None):
     import cv2
     manifest_path = folder / 'manifest.json'
     if manifest_path.exists():
@@ -466,7 +659,8 @@ def replay_filter(folder, *, recording=None):
     rows = [json.loads(line) for line in (folder/'measurements.jsonl').read_text().splitlines()]
     if not rows:
         raise ValueError('Empty measurement cache')
-    output = new_run(DETECTION_FOLDER, 'kalman-only', manifest['recording'])
+    detector = detector_of(folder)
+    output = new_run(DETECTION_FOLDER, 'kalman-only', manifest['recording'], detector, suffix)
     index = ({Path(row['file']).name: recording.index_path.parent / row['file']
               for row in recording.rows} if recording is not None else {})
     tracker = KalmanTracker(1/ESTIMATION_RATE_HZ, PROCESS_NOISE_POSITION,
@@ -514,7 +708,7 @@ def replay_filter(folder, *, recording=None):
     finally:
         if writer is not None:
             writer.release()
-    summary=dict(recording=manifest['recording'], cache=str(folder.resolve()),frames=len(rows),filter_only_hz=len(rows)/elapsed_filter,
+    summary=dict(recording=manifest['recording'], detector=detector, cache=str(folder.resolve()),frames=len(rows),filter_only_hz=len(rows)/elapsed_filter,
                  filter_seconds=elapsed_filter,end_to_end_seconds=perf_counter()-wall_start,
                  dt=tracker.dt,process_noise_pos=PROCESS_NOISE_POSITION,
                  process_noise_vel=PROCESS_NOISE_VELOCITY,measurement_noise=MEASUREMENT_NOISE_POSITION,
@@ -559,8 +753,19 @@ def select_stage_input(recording, mode):
     return choose([(path.relative_to(DATA_FOLDER.parent.parent).as_posix(), path)
                    for path in sorted(candidates)], 'saved input run')
 
+def make_detector(settings, categories):
+    """Return the selected detector (any name in DETECTOR_MODELS). 'gdino' is exactly the original setup."""
+    from .observation_models import ObjectDetector, make_detector as make_named_detector
+    if DETECTOR == 'gdino':
+        detector = ObjectDetector(settings.GDINO_MODEL, settings.CONFIDENCE, settings.DEVICE, categories)
+        detector.configure_cpu(settings.MODEL_INPUT_SHORT_EDGE, settings.CPU_THREADS)
+    else:
+        # YOLO_CONFIDENCE overrides the default threshold; otherwise DETECTOR_MODELS' value is used.
+        detector = make_named_detector(DETECTOR, categories, YOLO_CONFIDENCE.get(DETECTOR), settings.DEVICE)
+    print(f'Detector: {DETECTOR} ({detector.model_id})', flush=True)
+    return detector
 
-def full_pipeline_test(recording, settings):
+def full_pipeline_test(recording, settings, *, suffix=None):
     """Timed single-recording offline test. No realtime/rotation claim."""
     from .observation_models import ObjectDetector
     from dataclasses import replace
@@ -577,15 +782,17 @@ def full_pipeline_test(recording, settings):
     if not clouds or not infos:
         raise ValueError('Point clouds and camera calibration are required')
     categories = settings.CATEGORIES_BY_SCENARIO.get(recording.name.split('/')[0],settings.OBJECT_CATEGORIES)
+    
     load_start=perf_counter()
-    detector=ObjectDetector(settings.GDINO_MODEL,settings.CONFIDENCE,settings.DEVICE,categories)
-    detector.configure_cpu(settings.MODEL_INPUT_SHORT_EDGE,settings.CPU_THREADS)
+    detector=make_detector(settings, categories)
     detection_load=perf_counter()-load_start
     load_start=perf_counter()
-    preparation=PositionPreparation(detector.device)
+    # YOLOE makes its own masks -> SAM2 is not loaded. gdino/yoloworld use SAM2 as before.
+    preparation=PositionPreparation(detector.device, use_saved_masks=uses_builtin_mask(DETECTOR))
     preparation_load=perf_counter()-load_start
+    
     tracker=KalmanTracker(1/ESTIMATION_RATE_HZ,PROCESS_NOISE_POSITION,PROCESS_NOISE_VELOCITY,MEASUREMENT_NOISE_POSITION)
-    output = new_run(settings.OUTPUT_FOLDER, 'full-pipeline', recording.name)
+    output = new_run(settings.OUTPUT_FOLDER, 'full-pipeline', recording.name, DETECTOR, suffix)
     for name in ('object-detection', 'segmentation', 'depth-model', '3d-occlusion', 'kalman', 'timing', 'video', 'plots'):
         (output / name).mkdir(exist_ok=True)
     video=None
@@ -623,7 +830,11 @@ def full_pipeline_test(recording, settings):
                 detected=detector(image)
                 detector.synchronize()
                 detection_ms=(perf_counter()-start)*1000
-                measurement,mask=preparation.measure(image.data,detected.detections,xyz,K,tick)
+                saved=None
+                if uses_builtin_mask(DETECTOR):   # YOLOE, YOLO11/26-seg, Mask R-CNN: own mask, no SAM2
+                    from .observation_models import best_mask
+                    saved=best_mask(detector.core.last_masks,image.data.shape[:2],detector.confidence)
+                measurement,mask=preparation.measure(image.data,detected.detections,xyz,K,tick,saved_mask=saved)
                 stage=dict(preparation.last_timings)
                 start=perf_counter()
                 filtered,mode=filter_step(tracker,measurement)
@@ -646,7 +857,8 @@ def full_pipeline_test(recording, settings):
                 measured.flush()
                 from pipeline_visualization import pipeline_overlay
                 view = pipeline_overlay(detector.annotate(detected), mask, measurement,
-                                        dict(stage, detection_ms=detection_ms, kalman_ms=kalman_ms))
+                                        dict(stage, detection_ms=detection_ms, kalman_ms=kalman_ms),
+                                        detector=DETECTOR)
                 if video is None:
                     video=TestVideo(output / 'video',view.size,ESTIMATION_RATE_HZ, filename='pipeline.mp4')
                 latency=max(detection_ms/1000,1e-12)
@@ -661,7 +873,10 @@ def full_pipeline_test(recording, settings):
                 csvwriter.writerow(item)
                 handle.flush()
                 timings.append(item)
-                print(f"{number}/{len(samples)} | DINO {detection_ms/1000:.2f}s | SAM {stage['segmentation_ms']/1000:.2f}s | depth {stage['depth_ms']/1000:.2f}s | Kalman {kalman_ms:.3f}ms ({mode})",flush=True)
+                label = detector_label(DETECTOR)
+                mask_text = (f'mask: included in {label}' if uses_builtin_mask(DETECTOR)
+                             else f"SAM2 {stage['segmentation_ms']/1000:.2f}s")
+                print(f"{number}/{len(samples)} | {label} {detection_ms/1000:.2f}s | {mask_text} | depth {stage['depth_ms']/1000:.2f}s | Kalman {kalman_ms:.3f}ms ({mode})",flush=True)
     finally:
         if video is not None:
             video.close()
@@ -673,9 +888,13 @@ def full_pipeline_test(recording, settings):
                          median_ms=float(np.median([r[key] for r in items])),
                          p95_ms=float(np.percentile([r[key] for r in items],95))) for key in columns} if items else {}
     summary=dict(recording=recording.name,frames=len(timings),device=detector.device,
+                 detector=DETECTOR,                                     # NY: name in DETECTOR_MODELS
                  configured_model_input_short_edge=settings.MODEL_INPUT_SHORT_EDGE,
-                 detection_model=settings.GDINO_MODEL,sam_model=SAM2_MODEL,depth_model=DEPTH_MODEL,
-                 confidence=settings.CONFIDENCE,object_categories=categories,kalman_modes=modes,
+                 detection_model=detector.model_id,                     # ÄNDRAD: var settings.GDINO_MODEL
+                 sam_model=None if uses_builtin_mask(DETECTOR) else SAM2_MODEL,   # own mask -> no SAM2
+                 depth_model=DEPTH_MODEL,
+                 confidence=detector.confidence,                        # ÄNDRAD: var settings.CONFIDENCE
+                 object_categories=categories,kalman_modes=modes,
                  scheduled_rate_hz=ESTIMATION_RATE_HZ,kalman_dt=tracker.dt,
                  first_frame=timings[0],all_frames=statistics(timings),
                  excluding_first_frame=statistics(timings[1:]),
@@ -685,6 +904,7 @@ def full_pipeline_test(recording, settings):
                  rotation_filter_included=False,cloud_registration_verified=False,
                  offline_wall_seconds=perf_counter()-clock_start,accuracy_evaluated=False,
                  video=str(output/'video'/'pipeline.mp4'))
+    
     (output/'timing'/'timing_summary.json').write_text(json.dumps(summary,indent=2))
     print(f'Full pipeline output: {output}')
     for stage,result in summary['all_frames'].items():

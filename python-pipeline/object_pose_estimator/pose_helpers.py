@@ -76,7 +76,12 @@ def _select_z(z_pc, z_da, scale_state):
         scale_state["ratio"] = (C.DA_SCALE_EMA_ALPHA * r +
                                 (1.0 - C.DA_SCALE_EMA_ALPHA) * scale_state["ratio"])
         scale_state["calibrated"] = True
-
+    
+    
+    if z_pc is not None:                      # NY: punktmolnet är uppmätt djup, använd det först
+        return z_pc, "pointcloud"             # NY
+    
+    
     if z_da is not None:
         if scale_state["calibrated"]:
             return z_da * scale_state["ratio"], "depth_anything_scaled"
